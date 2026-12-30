@@ -1,6 +1,6 @@
 ---
 name: boobs-taste
-description: Visual exploration only for BOOBS. Use when comparing alternative native workspace layouts, hierarchy or visual directions. Return proposals to boobs-impeccable; do not use for implementation, routine fixes or sign-off.
+description: Compare alternative native BOOBS workspace layouts, hierarchy or visual directions. Return proposals to boobs-impeccable; do not use for implementation, routine fixes or sign-off.
 ---
 
 # Taste for BOOBS

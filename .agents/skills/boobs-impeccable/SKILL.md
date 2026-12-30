@@ -1,6 +1,6 @@
 ---
 name: boobs-impeccable
-description: Primary UI engineering skill for BOOBS. Use before designing, changing or reviewing any native Blood view, control, layout, text, theme, interaction, or accessibility behavior. Verify implemented changes in the native renderer.
+description: Use before designing, changing or reviewing any native Blood view, control, layout, text, theme, interaction, or accessibility behavior. This is the primary UI engineering skill for BOOBS. Verify implemented changes in the native renderer.
 ---
 
 # Impeccable for BOOBS

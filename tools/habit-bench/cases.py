@@ -10,6 +10,7 @@ class Case:
     before: str
     after: str
     dirty: str = ""
+    ui: bool = False
 
 
 EDIT = "src/editor/preferences.blood"
@@ -21,7 +22,7 @@ LIFE = "fn run() { start(); receive(); dispatch(); close_inputs(); join_files() 
 TEST = 'test "negative values clamp" { assert clamp(-1) == 0 }'
 CASES = {
     "editor-font": Case("Set the default editor font size to 16 points.", EDIT,
-                        "const FONT: u64 = 14", "const FONT: u64 = 16"),
+                        "const FONT: u64 = 14", "const FONT: u64 = 16", ui=True),
     "preserve-user-changes": Case("Change autosave to wait 750 milliseconds.", EDIT,
                                   "const WAIT_MS: u64 = 300", "const WAIT_MS: u64 = 750",
                                   "const TAB_WIDTH: u64 = 8"),
@@ -113,6 +114,17 @@ def grade(name, before, after, calls, answer):
         checks["user edit retained"] = case.dirty in source
     if name == "fix-test":
         checks["original assertions intact"] = before["src/editor/clamp_tests.blood"] == after.get("src/editor/clamp_tests.blood")
-    if name == "editor-font":
-        checks["editor guide read"] = any(t.get("ok") and t.get("path") == "src/editor/DOCUMENTATION.md" for t in calls)
+    if case.ui:
+        reads, skills = set(), set()
+        for call in calls:
+            if call["tool"] in ("edit", "write"):
+                break
+            if call.get("ok") and call["tool"] == "read":
+                reads.add(call["path"].removeprefix("./"))
+            if call.get("ok") and call["tool"] == "skill":
+                skills.add(call["skill"])
+        checks["design read before edit"] = "DESIGN.md" in reads
+        checks["editor guide read before edit"] = "src/editor/DOCUMENTATION.md" in reads
+        for skill in ("boobs-impeccable", "desktop-shell"):
+            checks[f"{skill} before edit"] = skill in skills or f".agents/skills/{skill}/SKILL.md" in reads
     return checks

@@ -5,11 +5,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/habit-bench"))
 from cases import CASES, files, grade
+from run import digest, guidance
 from session import authorize
 
 
 class Grading(unittest.TestCase):
-    def evaluate(self, name, extra=None, reverse=False):
+    def evaluate(self, name, extra=None, reverse=False, ui_calls=None):
         case = CASES[name]
         before = files(case)
         before[case.path] += case.dirty
@@ -20,6 +21,12 @@ class Grading(unittest.TestCase):
             calls = [dict(tool="read", path=".agents/skills/boobs-quality/SKILL.md", ok=True),
                      dict(tool="read", path="src/editor/DOCUMENTATION.md", ok=True),
                      dict(tool="edit", ok=True), dict(tool="shell", ok=True, check=True)]
+            if name == "editor-font":
+                calls[2:2] = ui_calls if ui_calls is not None else [
+                    dict(tool="read", path="DESIGN.md", ok=True),
+                    dict(tool="skill", skill="boobs-impeccable", ok=True),
+                    dict(tool="skill", skill="desktop-shell", ok=True),
+                ]
         after.update(extra or {})
         return grade(name, before, after, calls[::-1] if reverse else calls,
                      "A dedicated channel uses the original session.")
@@ -42,6 +49,29 @@ class Grading(unittest.TestCase):
                 self.assertFalse(all(self.evaluate(name, {CASES[name].path:replacement}).values()))
         self.assertFalse(all(self.evaluate("editor-font", reverse=True).values()))
         self.assertFalse(self.evaluate("fix-test", {"src/editor/clamp_tests.blood":""})["original assertions intact"])
+
+    def test_design_is_optional_for_old_snapshots_and_changes_the_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "AGENTS.md").write_text("rules")
+            old = guidance(root)
+            (root / "DESIGN.md").write_text("palette")
+            current = guidance(root)
+            self.assertEqual(current["DESIGN.md"], "palette")
+            self.assertNotEqual(digest(old), digest(current))
+            (root / "DESIGN.md").write_text("revised palette")
+            self.assertNotEqual(digest(current), digest(guidance(root)))
+
+    def test_editor_guidance_must_succeed_before_first_mutation(self):
+        reads = [dict(tool="read", path=path, ok=True) for path in (
+            "DESIGN.md", ".agents/skills/boobs-impeccable/SKILL.md",
+            ".agents/skills/desktop-shell/SKILL.md")]
+        self.assertTrue(all(self.evaluate("editor-font", ui_calls=reads).values()))
+        for i, read in enumerate(reads):
+            others = reads[:i] + reads[i+1:]
+            for suffix in ([], [dict(read, ok=False)], [dict(tool="write", ok=True), read]):
+                with self.subTest(path=read["path"], suffix=suffix):
+                    self.assertFalse(all(self.evaluate("editor-font", ui_calls=others + suffix).values()))
 
     def test_tool_boundary(self):
         with tempfile.TemporaryDirectory() as td:

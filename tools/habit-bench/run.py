@@ -30,8 +30,9 @@ def digest(mapping):
 
 def guidance(root):
     paths = [root / "AGENTS.md"]
-    if (root/"AGENTS.override.md").is_file():
-        paths.append(root/"AGENTS.override.md")
+    for filename in ("AGENTS.override.md", "DESIGN.md"):
+        if (root / filename).is_file():
+            paths.append(root / filename)
     for directory in (".agents/skills", ".opencode/skills", "src", "packages", "docs/agents"):
         paths.extend((root / directory).rglob("*.md"))
     return {str(p.relative_to(root)): p.read_text() for p in paths if p.resolve() == p}
