@@ -1,0 +1,29 @@
+Vlad
+Copyright 2026 Guilherme Wohl
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+Vlad is built with Blood (https://github.com/anomalyco/blood), used under the
+MIT License, Copyright 2026 Anomaly. Its skill for coding agents is included
+unchanged in .claude/skills/blood, with its licence.
+
+Parts of the Markdown editor are ported to Blood, with changes, from Winc
+v0.1.970 (https://github.com/DEEIX-AI/Winc), Copyright 2026 Chenyme and
+DEEIX AI, licensed under the Apache License, Version 2.0.
+
+The line icons are ported from cpui-icons 0.4.1
+(https://github.com/DEEIX-AI/Winc), Copyright 2026 Chenyme and DEEIX AI,
+licensed under the Apache License, Version 2.0. packages/icons/PORTED.md lists
+them.
+
+The emoji names come from gemoji (https://github.com/github/gemoji),
+Copyright 2019 GitHub, Inc., licensed under the MIT License.
+
+The published vlad-window contains wgpu-native 29.0.1.1
+(https://github.com/gfx-rs/wgpu-native), Copyright the gfx-rs developers, and
+the Rust crates it is built from, used under the MIT License or the Apache
+License, Version 2.0, at the choice of the user.
+
+The published programs load these libraries from the system and do not contain
+them: glibc, Wayland, xkbcommon, xcb, FreeType, HarfBuzz and Fontconfig.

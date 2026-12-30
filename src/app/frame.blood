@@ -1,0 +1,54 @@
+namespace boobs
+
+// Independent limits leave time for disk results, gaze and the next UI turn.
+priv fn drain_events(
+    mut app: App,
+    events: std.sync.Channel<opencode.Event>,
+    files: std.sync.Channel<boobs.workspace.Event>,
+    points: std.sync.Channel<boobs.gaze.Event>,
+    now_ns: () -> u64
+) -> bool {
+    let changed = false
+    for _ in 0..128u64 {
+        let .Ok(event) = events.try_recv() else { break }
+        boobs.sync.receive(mut app.agent, event, now_ns() % 97)
+        if app.agent.online && app.prefs.server != app.agent.connection.base {
+            app.prefs.server = app.agent.connection.base.clone()
+            app.url = app.prefs.server.clone()
+            persist(mut app)
+        }
+        changed = true
+    }
+
+    for _ in 0..16u64 {
+        let .Ok(event) = files.try_recv() else { break }
+        result(mut app, event)
+        changed = true
+    }
+
+    for _ in 0..32u64 {
+        let .Ok(event) = points.try_recv() else { break }
+        boobs.gaze.apply(mut app.gaze, event)
+        changed = true
+    }
+    changed
+}
+
+priv fn dispatch_session_effects(mut app: App, subscriptions: std.sync.Channel<opencode.Connection>) {
+    if app.agent.subscribe && subscriptions.try_send(app.agent.connection.clone()).is_ok() {
+        app.agent.subscribe = false
+    }
+    if app.agent.refresh_diff {
+        disk(mut app, .Diff)
+        app.agent.refresh_diff = false
+    }
+}
+
+priv fn reconcile_frame(mut app: App, changed: bool) -> bool {
+    let selected = app.agent.selected
+    if changed || (selected < app.agent.sessions.len() && app.agent.sessions[selected].id.value != app.composer_id) {
+        reconcile_composer(mut app)
+        return true
+    }
+    false
+}

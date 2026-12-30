@@ -1,0 +1,50 @@
+namespace documents
+
+@derive(Copy, Eq, Show) pub enum Precedence { Earlier, Later }
+
+pub fn Edit.rebased_over(edit: Edit, other: Edit, precedence: Precedence) -> Edit {
+    let side = match precedence {
+        .Earlier => Side.Before,
+        .Later => Side.After,
+    }
+    let replacements = rebased_replacements(edit.replacements, shifts_of(other.replacements), side)
+    Edit { base: revision_after(edit.base), replacements }
+}
+
+priv fn rebased_replacements(replacements: [Replacement], shifts: [Shift], side: Side) -> Vec<Replacement> {
+    let rebased: Vec<Replacement> = []
+    for replacement in replacements {
+        if !replacement.text.is_empty() {
+            let at = moved_insertion(shifts, replacement.start, side)
+            join_replacement(mut rebased, Replacement { start: at, end: at, text: replacement.text.clone() })
+        }
+        remove_surviving(mut rebased, replacement.start, replacement.end, shifts)
+    }
+    rebased
+}
+
+priv fn remove_surviving(mut rebased: Vec<Replacement>, start: u64, end: u64, shifts: [Shift]) {
+    let survivor = start
+    let first = shifts.partition_point { shift => shift.end <= start }
+    for index in first..shifts.len() {
+        if shifts[index].start >= end { break }
+        remove_piece(mut rebased, survivor, shifts[index].start, shifts)
+        survivor = std.num.max(survivor, shifts[index].end)
+    }
+    remove_piece(mut rebased, survivor, end, shifts)
+}
+
+priv fn remove_piece(mut rebased: Vec<Replacement>, start: u64, end: u64, shifts: [Shift]) {
+    if start >= end { return }
+    let moved = moved_insertion(shifts, start, .After)
+    join_replacement(mut rebased, Replacement { start: moved, end: moved + (end - start), text: "" })
+}
+
+priv fn join_replacement(mut rebased: Vec<Replacement>, move next: Replacement) {
+    let count = rebased.len()
+    if count > 0 && next.text.is_empty() && rebased[count - 1].end == next.start {
+        rebased[count - 1].end = next.end
+        return
+    }
+    rebased.push(next)
+}

@@ -1,0 +1,42 @@
+namespace documents
+
+priv fn rebased(ours: Replacement, theirs: Replacement, precedence: Precedence) -> Vec<Replacement> fails { MalformedEdit } {
+    let start = Revision { number: 0 }
+    let edit = Edit.new(start, [ours.clone()])?.rebased_over(Edit.new(start, [theirs.clone()])?, precedence)
+    edit.replacements().to_vec()
+}
+
+test "an edit moves with the text inserted before it" {
+    assert rebased(replacing(4, 6, "x"), replacing(0, 1, "abc"), .Later)? == [replacing(6, 8, "x")]
+}
+
+test "of two insertions at the same place, the earlier one stays first" {
+    assert rebased(replacing(2, 2, "x"), replacing(2, 2, "abc"), .Later)? == [replacing(5, 5, "x")]
+    assert rebased(replacing(2, 2, "x"), replacing(2, 2, "abc"), .Earlier)? == [replacing(2, 2, "x")]
+}
+
+test "removing a passage spares what someone else inserted inside it" {
+    assert rebased(replacing(2, 8, ""), replacing(5, 5, "abc"), .Later)? == [replacing(2, 5, ""), replacing(8, 11, "")]
+}
+
+test "removing what someone else already removed changes nothing" {
+    assert rebased(replacing(3, 5, ""), replacing(2, 8, ""), .Later)?.is_empty()
+}
+
+test "two people editing the same text at once end with the same text" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let start = Revision { number: 0 }
+    for _ in 0..400 {
+        let pieces = random.below(12)
+        let original = random_text(mut random, pieces)
+        let first = Edit.new(start, random_replacements(mut random, original))?
+        let second = Edit.new(start, random_replacements(mut random, original))?
+        let ours = Text.new(original)
+        ours.apply(first)?
+        ours.apply(second.rebased_over(first, .Later))?
+        let theirs = Text.new(original)
+        theirs.apply(second)?
+        theirs.apply(first.rebased_over(second, .Earlier))?
+        assert ours.to_str() == theirs.to_str()
+    }
+}

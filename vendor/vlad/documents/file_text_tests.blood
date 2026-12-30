@@ -1,0 +1,22 @@
+namespace documents
+
+test "a file keeps its byte order mark and its line endings" {
+    let bytes = std.bytes.of_str("\u{FEFF}um\r\ndois\ntrês")
+    let file = FileText.from_bytes(bytes)?
+    assert file.byte_order_mark == .Present
+    assert file.content == "um\r\ndois\ntrês"
+    assert file.to_bytes() == bytes
+}
+
+test "a file that is not text is refused at its first bad byte" {
+    let marked: [u8; 6] = [0xEF, 0xBB, 0xBF, 'a', 0xFF, 'b']
+    assert (try FileText.from_bytes(marked)).err() == .Some(NotText { offset: 4 })
+}
+
+test "text takes the line ending of the document it enters" {
+    assert Text.new("a\r\nb").line_ending() == .CarriageReturnLineFeed
+    assert Text.new("a\nb").line_ending() == .LineFeed
+    assert Text.new("a").line_ending() == .LineFeed
+    assert LineEnding.CarriageReturnLineFeed.applied_to("x\ny\r\nz") == "x\r\ny\r\nz"
+    assert LineEnding.LineFeed.applied_to("x\r\ny") == "x\ny"
+}

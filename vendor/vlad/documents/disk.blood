@@ -1,0 +1,82 @@
+namespace documents
+
+pub struct Snapshot { priv file: FileText, priv state: TextState, priv fingerprint: Fingerprint }
+
+@derive(Eq, Show) pub enum DiskChange { TextUnchanged, Reloaded { edit: Edit }, Conflicted }
+
+@derive(Copy, Eq, Show) pub struct UnresolvedConflict {}
+
+@derive(Copy, Eq, Show) pub struct NoConflict {}
+
+pub fn Snapshot.to_bytes(snapshot: Snapshot) -> Vec<u8> { snapshot.file.to_bytes() }
+
+pub fn Document.has_unsaved_changes(document: Document) -> bool {
+    document.saved_state != .Some(document.state)
+}
+
+pub fn Document.conflict(document: Document) -> Option<view FileText> {
+    match document.conflict {
+        .Some(theirs) => .Some(theirs),
+        .None => .None,
+    }
+}
+
+pub fn Document.snapshot(mut document: Document) -> Snapshot fails { UnresolvedConflict } {
+    if document.conflict.is_some() { fail UnresolvedConflict {} }
+    document.history.streak = .Broken
+    let file = file_of(document)
+    let fingerprint = fingerprint_of(file)
+    Snapshot { file, state: document.state, fingerprint }
+}
+
+pub fn Document.record_saved(mut document: Document, snapshot: Snapshot) {
+    document.saved_state = .Some(snapshot.state)
+    document.disk = .Some(snapshot.fingerprint)
+}
+
+pub fn Document.record_disk_change(mut document: Document, move theirs: FileText) -> DiskChange {
+    let fingerprint = fingerprint_of(theirs)
+    if document.disk == .Some(fingerprint) { return .TextUnchanged }
+    let was_clean = !document.has_unsaved_changes()
+    document.disk = .Some(fingerprint)
+    if document.text.holds(theirs.content) {
+        document.byte_order_mark = theirs.byte_order_mark
+        document.saved_state = .Some(document.state)
+        document.conflict = .None
+        return .TextUnchanged
+    }
+    if was_clean { return .Reloaded(replace_with(mut document, theirs)) }
+    document.saved_state = .None
+    document.conflict = .Some(theirs)
+    .Conflicted
+}
+
+pub fn Document.keep_ours(mut document: Document) fails { NoConflict } {
+    if document.conflict.is_none() { fail NoConflict {} }
+    document.conflict = .None
+}
+
+pub fn Document.take_theirs(mut document: Document) -> Edit fails { NoConflict } {
+    let .Some(theirs) = std.mem.replace(mut document.conflict, .None) else { fail NoConflict {} }
+    replace_with(mut document, theirs)
+}
+
+priv fn file_of(document: Document) -> FileText {
+    FileText { byte_order_mark: document.byte_order_mark, content: document.text.to_str() }
+}
+
+priv fn replace_with(mut document: Document, file: FileText) -> Edit {
+    let edit = replace_text(mut document, differences(document.text.to_str(), file.content))
+    document.byte_order_mark = file.byte_order_mark
+    document.saved_state = .Some(document.state)
+    edit
+}
+
+priv fn replace_text(mut document: Document, move replacements: Vec<Replacement>) -> Edit {
+    if replacements.is_empty() { return Edit { base: document.revision, replacements } }
+    let state = document.state
+    let applied = commit(mut document, .None, move replacements)
+    document.state = fresh_state(mut document)
+    record_whole_step(mut document.history, UndoStep { replacements: applied.inverse, selection: .None, state })
+    applied.edit
+}

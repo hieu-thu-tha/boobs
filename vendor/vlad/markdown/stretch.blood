@@ -1,0 +1,152 @@
+namespace markdown
+
+priv const LONGEST_STRETCH: u64 = 128
+
+priv const NEW_STRETCH: u64 = 64
+
+priv struct TopBlock {
+    priv block: Block
+    priv line_start: u64
+    priv begins: Start
+    priv labels: Vec<str>
+}
+
+priv struct Stretch {
+    priv at: u64
+    priv first: u64
+    priv blocks: Vec<TopBlock>
+    priv headings: Vec<HeadingPlace>
+}
+
+@derive(Copy, Eq, Show) pub enum HeadingWords { Written, Missing }
+
+@derive(Copy, Eq, Show) pub struct HeadingPlace { pub block: u64, pub level: HeadingLevel, pub words: HeadingWords }
+
+@derive(Copy) priv struct Place { priv stretch: u64, priv within: u64 }
+
+priv fn new_stretch(at: u64, move blocks: Vec<TopBlock>) -> Stretch {
+    let headings: Vec<HeadingPlace> = []
+    for index in 0..blocks.len() {
+        if blocks[index].block.content is .Heading { level, inlines } {
+            headings.push(HeadingPlace { block: index, level, words: if inlines.is_empty() { .Missing } else { .Written } })
+        }
+    }
+    Stretch { at, first: 0, blocks: move blocks, headings: move headings }
+}
+
+priv fn first_failing(count: u64, holds: |u64| -> bool) -> u64 {
+    loop (low: u64 = 0, high: u64 = count) {
+        if low >= high { break low }
+        let middle = (low + high) / 2
+        if holds(middle) { continue(middle + 1, high) } else { continue(low, middle) }
+    }
+}
+
+fn Document.place(document: Document, index: u64) -> Place {
+    let after = first_failing(document.stretches.len()) { at => document.stretches[at].first <= index }
+    Place { stretch: after - 1, within: index - document.stretches[after - 1].first }
+}
+
+fn Document.line_start(document: Document, index: u64) -> u64 {
+    let place = document.place(index)
+    document.stretches[place.stretch].at + document.stretches[place.stretch].blocks[place.within].line_start
+}
+
+fn Document.begins(document: Document, index: u64) -> Start {
+    let place = document.place(index)
+    document.stretches[place.stretch].blocks[place.within].begins
+}
+
+fn Document.first_block_from_line(document: Document, start: u64) -> u64 {
+    first_failing(document.count()) { index => document.line_start(index) < start }
+}
+
+fn Document.opens_fresh_block(document: Document, start: u64) -> bool {
+    let index = document.first_block_from_line(start)
+    index < document.count() && document.line_start(index) == start && document.begins(index) == .Fresh
+}
+
+fn Document.fresh_block_at_or_before(document: Document, index: u64) -> u64 {
+    let fresh = index
+    while fresh > 0 && document.begins(fresh) == .WithinParagraph {
+        fresh -= 1
+    }
+    fresh
+}
+
+fn Document.put_blocks(mut document: Document, replaced: Range, move blocks: Vec<TopBlock>, shift: Shift) {
+    let touched = document.stretches_around(replaced)
+    let base = if touched.is_empty() { 0 } else { document.stretches[touched.start].at }
+    let joined: Vec<TopBlock> = []
+    let following: Vec<TopBlock> = []
+    for index in touched.start..touched.end {
+        let Stretch { at, first, .. } = document.stretches[index]
+        let position = first
+        for top in move std.mem.take(mut document.stretches[index].blocks) {
+            if position < replaced.start { joined.push(move top) }
+            else if position >= replaced.end {
+                shift_top_block(mut top, Shift { removed: base + shift.removed, inserted: at + shift.inserted })
+                following.push(move top)
+            }
+            position += 1
+        }
+    }
+    for top in mut blocks {
+        shift_top_block(mut top, Shift { removed: base, inserted: 0 })
+    }
+    joined.append_move(move blocks)
+    joined.append_move(move following)
+    document.put_stretches(touched, stretches_of(base, move joined), shift)
+}
+
+fn Document.stretches_around(document: Document, blocks: Range) -> Range {
+    let count = document.stretches.len()
+    if count == 0 { return Range { start: 0, end: 0 } }
+    let start = if blocks.start >= document.count() { count - 1 } else { document.place(blocks.start).stretch }
+    let end = if blocks.is_empty() { start } else { document.place(blocks.end - 1).stretch }
+    Range { start, end: end + 1 }
+}
+
+priv fn stretches_of(base: u64, move blocks: Vec<TopBlock>) -> Vec<Stretch> {
+    if blocks.is_empty() { return [] }
+    if blocks.len() <= LONGEST_STRETCH { return [new_stretch(base, move blocks)] }
+    let stretches: Vec<Stretch> = []
+    let part: Vec<TopBlock> = []
+    let start: u64 = 0
+    for top in move blocks {
+        if part.len() == NEW_STRETCH {
+            stretches.push(new_stretch(base + start, std.mem.take(mut part)))
+            start = top.line_start
+        }
+        shift_top_block(mut top, Shift { removed: start, inserted: 0 })
+        part.push(move top)
+    }
+    stretches.push(new_stretch(base + start, move part))
+    stretches
+}
+
+fn Document.put_stretches(mut document: Document, replaced: Range, move stretches: Vec<Stretch>, shift: Shift) {
+    let kept = std.mem.take(mut document.stretches)
+    let index: u64 = 0
+    for stretch in move kept {
+        if index == replaced.start { document.stretches.append_move(std.mem.take(mut stretches)) }
+        if index < replaced.start { document.stretches.push(move stretch) }
+        else if index >= replaced.end {
+            stretch.at = shifted_position(stretch.at, shift)
+            document.stretches.push(move stretch)
+        }
+        index += 1
+    }
+    document.stretches.append_move(move stretches)
+    let first: u64 = 0
+    for stretch in mut document.stretches {
+        stretch.first = first
+        first += stretch.blocks.len()
+    }
+}
+
+priv fn shift_top_block(mut top: TopBlock, shift: Shift) {
+    if shift.removed == shift.inserted { return }
+    top.line_start = shifted_position(top.line_start, shift)
+    shift_block(mut top.block, shift)
+}

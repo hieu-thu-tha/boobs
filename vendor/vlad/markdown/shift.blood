@@ -1,0 +1,165 @@
+namespace markdown
+
+priv fn shift_block(mut block: Block, shift: Shift) {
+    shift_range(mut block.range, shift)
+    shift_ranges(mut block.marks, shift)
+    block.content = shifted_content(std.mem.replace(mut block.content, .Rule), shift)
+}
+
+priv fn shifted_content(move content: BlockContent, shift: Shift) -> BlockContent {
+    match move content {
+        .Paragraph { inlines } => .Paragraph { inlines: shifted_inlines(move inlines, shift) },
+        .Heading { level, inlines } => .Heading { level, inlines: shifted_inlines(move inlines, shift) },
+        .Quote { blocks } => .Quote { blocks: shifted_blocks(move blocks, shift) },
+        .Callout { kind, blocks } => .Callout { kind, blocks: shifted_blocks(move blocks, shift) },
+        .List { numbering, spacing, items } => .List { numbering, spacing, items: shifted_items(move items, shift) },
+        .Table { alignments, header, rows } => .Table {
+            alignments: move alignments,
+            header: shifted_row(move header, shift),
+            rows: shifted_rows(move rows, shift),
+        },
+        .Code { origin, lines } => .Code { origin: shifted_origin(origin, shift), lines: shifted_lines(move lines, shift) },
+        .Mermaid { lines } => .Mermaid { lines: shifted_lines(move lines, shift) },
+        .Mathematics { lines } => .Mathematics { lines: shifted_lines(move lines, shift) },
+        .Html { lines } => .Html { lines: shifted_lines(move lines, shift) },
+        .FrontMatter { lines } => .FrontMatter { lines: shifted_lines(move lines, shift) },
+        .Rule => .Rule,
+        .Footnote { label, blocks } => .Footnote {
+            label: shifted_range(label, shift),
+            blocks: shifted_blocks(move blocks, shift),
+        },
+        .Definition { label, destination, title } => .Definition {
+            label: shifted_range(label, shift),
+            destination: shifted_range(destination, shift),
+            title: shifted_title(move title, shift),
+        },
+    }
+}
+
+priv fn shift_range(mut range: Range, shift: Shift) {
+    range = shifted_range(range, shift)
+}
+
+priv fn shift_ranges(mut ranges: Vec<Range>, shift: Shift) {
+    for range in mut ranges {
+        shift_range(mut range, shift)
+    }
+}
+
+priv fn shifted_ranges(move ranges: Vec<Range>, shift: Shift) -> Vec<Range> {
+    shift_ranges(mut ranges, shift)
+    ranges
+}
+
+priv fn shifted_blocks(move blocks: Vec<Block>, shift: Shift) -> Vec<Block> {
+    for block in mut blocks {
+        shift_block(mut block, shift)
+    }
+    blocks
+}
+
+priv fn shifted_items(move items: Vec<ListItem>, shift: Shift) -> Vec<ListItem> {
+    for item in mut items {
+        shift_range(mut item.range, shift)
+        shift_ranges(mut item.marks, shift)
+        if item.task is .Some(task) {
+            item.task = .Some(Task { range: shifted_range(task.range, shift), ..task })
+        }
+        for block in mut item.blocks {
+            shift_block(mut block, shift)
+        }
+    }
+    items
+}
+
+priv fn shifted_rows(move rows: Vec<TableRow>, shift: Shift) -> Vec<TableRow> {
+    for row in mut rows {
+        shift_row(mut row, shift)
+    }
+    rows
+}
+
+priv fn shifted_row(move row: TableRow, shift: Shift) -> TableRow {
+    shift_row(mut row, shift)
+    row
+}
+
+priv fn shift_row(mut row: TableRow, shift: Shift) {
+    shift_range(mut row.range, shift)
+    shift_ranges(mut row.marks, shift)
+    for cell in mut row.cells {
+        shift_range(mut cell.range, shift)
+        shift_ranges(mut cell.marks, shift)
+        shift_inlines(mut cell.inlines, shift)
+    }
+}
+
+priv fn shifted_origin(origin: CodeOrigin, shift: Shift) -> CodeOrigin {
+    if origin is .Fenced { language: .Some(language) } { return .Fenced { language: .Some(shifted_range(language, shift)) } }
+    origin
+}
+
+priv fn shifted_lines(move lines: Vec<CodeLine>, shift: Shift) -> Vec<CodeLine> {
+    for line in mut lines {
+        shift_range(mut line.range, shift)
+    }
+    lines
+}
+
+priv fn shifted_title(move title: Option<Vec<Range>>, shift: Shift) -> Option<Vec<Range>> {
+    match move title {
+        .Some(pieces) => .Some(shifted_ranges(move pieces, shift)),
+        .None => .None,
+    }
+}
+
+priv fn shift_inlines(mut inlines: Vec<Inline>, shift: Shift) {
+    for inline in mut inlines {
+        shift_range(mut inline.range, shift)
+        shift_ranges(mut inline.marks, shift)
+        inline.content = shifted_inline_content(std.mem.replace(mut inline.content, .Text), shift)
+    }
+}
+
+priv fn shifted_inlines(move inlines: Vec<Inline>, shift: Shift) -> Vec<Inline> {
+    shift_inlines(mut inlines, shift)
+    inlines
+}
+
+priv fn shifted_inline_content(move content: InlineContent, shift: Shift) -> InlineContent {
+    match move content {
+        .Code { pieces } => .Code { pieces: shifted_ranges(move pieces, shift) },
+        .Mathematics { display, pieces } => .Mathematics { display, pieces: shifted_ranges(move pieces, shift) },
+        .Html { pieces } => .Html { pieces: shifted_ranges(move pieces, shift) },
+        .Emphasis { inlines } => .Emphasis { inlines: shifted_inlines(move inlines, shift) },
+        .Strong { inlines } => .Strong { inlines: shifted_inlines(move inlines, shift) },
+        .Strike { inlines } => .Strike { inlines: shifted_inlines(move inlines, shift) },
+        .Highlight { inlines } => .Highlight { inlines: shifted_inlines(move inlines, shift) },
+        .Link { target, inlines } => .Link {
+            target: shifted_target(move target, shift),
+            inlines: shifted_inlines(move inlines, shift),
+        },
+        .Image { target, inlines } => .Image {
+            target: shifted_target(move target, shift),
+            inlines: shifted_inlines(move inlines, shift),
+        },
+        .FootnoteReference { label } => .FootnoteReference { label: shifted_range(label, shift) },
+        .Text => .Text,
+        .Escape => .Escape,
+        .Entity { text } => .Entity { text: move text },
+        .Emoji { text } => .Emoji { text: move text },
+        .SoftBreak => .SoftBreak,
+        .HardBreak => .HardBreak,
+        .Autolink { kind } => .Autolink { kind },
+    }
+}
+
+priv fn shifted_target(move target: LinkTarget, shift: Shift) -> LinkTarget {
+    match move target {
+        .Direct { destination, title } => .Direct {
+            destination: shifted_range(destination, shift),
+            title: shifted_title(move title, shift),
+        },
+        .Reference { label } => .Reference { label: shifted_range(label, shift) },
+    }
+}

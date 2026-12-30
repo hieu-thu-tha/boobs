@@ -1,0 +1,4 @@
+eyetrax==0.4.0
+mediapipe==1.5.0
+numpy==1.26.4
+opencv-python==4.11.0.86

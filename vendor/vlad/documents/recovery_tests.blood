@@ -1,0 +1,59 @@
+namespace documents
+
+priv fn recovered(document: Document, move disk: Option<FileText>) -> Document fails { DamagedRecord } {
+    Document.recover(RecoveryRecord.from_bytes(document.recovery_record().to_bytes())?, move disk)
+}
+
+test "unsaved text comes back after a crash and is still unsaved" {
+    let document = opened("a\r\n")
+    change_now(mut document, ANA, 0, 0, "não salvo ")?
+    let restored = recovered(document, .Some(plain("a\r\n")))?
+    assert restored.text().to_str() == "não salvo a\r\n"
+    assert restored.has_unsaved_changes()
+    assert restored.conflict().is_none()
+}
+
+test "text of a file that was never saved comes back after a crash" {
+    let document = Document.new()
+    change_now(mut document, ANA, 0, 0, "rascunho")?
+    let restored = recovered(document, .None)?
+    assert restored.text().to_str() == "rascunho"
+    assert restored.has_unsaved_changes()
+}
+
+test "a file changed while we were down is a conflict" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let restored = recovered(document, .Some(plain("deles")))?
+    assert restored.text().to_str() == "nosso"
+    assert text_of_conflict(restored) == .Some("deles")
+}
+
+test "an unresolved conflict is still a conflict after a crash" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    let restored = recovered(document, .Some(plain("deles")))?
+    assert text_of_conflict(restored) == .Some("deles")
+}
+
+test "a crash right after a save leaves nothing unsaved" {
+    let document = opened("a")
+    assert !recovered(document, .Some(plain("a")))?.has_unsaved_changes()
+    change_now(mut document, ANA, 0, 1, "b")?
+    assert !recovered(document, .Some(plain("b")))?.has_unsaved_changes()
+}
+
+test "a record cut short or altered anywhere is refused" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 0, "não salvo ")?
+    let bytes = document.recovery_record().to_bytes()
+    for length in 0..bytes.len() {
+        assert (try RecoveryRecord.from_bytes(bytes.view_of()[0..length])).is_err()
+    }
+    for index in 0..bytes.len() {
+        let altered = bytes.clone()
+        altered[index] = altered[index] ^ 1
+        assert (try RecoveryRecord.from_bytes(altered)).is_err()
+    }
+}

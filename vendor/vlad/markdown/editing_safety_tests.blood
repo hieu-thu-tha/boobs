@@ -1,0 +1,57 @@
+namespace markdown
+
+priv fn every_edit(document: Document, selection: Selection) -> Vec<Option<Edit>> {
+    let edits: Vec<Option<Edit>> = []
+    for style in [LineBreak.Paragraph, LineBreak.Line, LineBreak.Continuation] {
+        edits.push(break_line(document, selection, style))
+    }
+    for nesting in [Nesting.Deeper, Nesting.Shallower] {
+        edits.push(change_nesting(document, selection, nesting))
+    }
+    for format in [Format.Strong, Format.Emphasis, Format.Strike, Format.Highlight, Format.Code, Format.Link] {
+        edits.push(toggle_format(document, selection, format))
+    }
+    for step in [TableStep.Next, TableStep.Previous, TableStep.Below] {
+        edits.push(move_in_table(document, selection, step))
+    }
+    for change in [TableChange.RowAbove, TableChange.RowBelow, TableChange.ColumnBefore, TableChange.ColumnAfter, TableChange.RemoveRow, TableChange.RemoveColumn, TableChange.Align { alignment: .Right }] {
+        edits.push(change_table(document, selection, change))
+    }
+    edits.push(paste_link(document, selection, "https://x.org"))
+    edits.push(toggle_heading(document, selection, HeadingLevel(2)))
+    edits.push(toggle_task(document, selection))
+    edits.push(insert_block(document, selection, .Quote))
+    edits.push(insert_block(document, selection, .Table { columns: TableSize(2), rows: TableSize(1) }))
+    edits
+}
+
+priv fn problem_with(source: str, edit: Edit) -> str {
+    let previous_end: u64 = 0
+    for replacement in edit.replacements {
+        if replacement.range.start < previous_end || replacement.range.end < replacement.range.start { return "replacements overlap" }
+        previous_end = replacement.range.end
+    }
+    let document = parse(source.clone())
+    document.apply(edit) catch { InvalidRange { .. } => return "a replacement is outside the text" }
+    let result = document.source()
+    let range = edit.selection.range()
+    if range.end > result.len() { return "the selection is outside the text" }
+    if !result.is_char_boundary(range.start) || !result.is_char_boundary(range.end) { return "the selection splits a character" }
+    ""
+}
+
+test "every editing rule gives edits that fit the text, whatever the text" (seed: u64) {
+    let randomness = Randomness { state: seed + 31 }
+    for _ in 0..400 {
+        let source = random_rich_source(mut randomness, 16)
+        let document = parse(source.clone())
+        let anchor = source.floor_char_boundary(next_below(mut randomness, source.len() + 1))
+        let head = source.floor_char_boundary(next_below(mut randomness, source.len() + 1))
+        let selection = if next_below(mut randomness, 2) == 0 { Selection.caret(head) } else { Selection { anchor, head } }
+        let edits = every_edit(document, selection)
+        for index in 0..edits.len() {
+            let problem = if edits[index] is .Some(edit) { problem_with(source, edit) } else { "" }
+            assert problem.is_empty() || "${index} ${std.text.fmt_quoted(source)} ${selection}: ${problem}" == ""
+        }
+    }
+}

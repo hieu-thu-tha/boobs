@@ -1,0 +1,254 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub enum TableStep { Next, Previous, Below }
+
+@derive(Copy, Eq, Show) pub enum TableChange {
+    RowAbove
+    RowBelow
+    ColumnBefore
+    ColumnAfter
+    RemoveRow
+    RemoveColumn
+    Align { alignment: Alignment }
+}
+
+priv struct TableCaret {
+    priv delimiter: Range
+    priv rows: Vec<Range>
+    priv row: u64
+    priv column: u64
+    priv width: u64
+}
+
+pub fn move_in_table(document: Document, requested: Selection, step: TableStep) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let .Some(table) = table_caret(document, selection.head) else { return .None }
+    let is_last_row = table.row + 1 == table.rows.len()
+    let is_last_column = table.column + 1 >= row_cells(source, table, table.row).len()
+    match step {
+        .Next => {
+            if !is_last_column { return .Some(select_cell(source, table, table.row, table.column + 1)) }
+            if is_last_row { .Some(add_row_below(source, table, 0)) } else { .Some(select_cell(source, table, table.row + 1, 0)) }
+        },
+        .Previous => {
+            if table.column > 0 { return .Some(select_cell(source, table, table.row, table.column - 1)) }
+            if table.row == 0 { return .Some(select_cell(source, table, 0, 0)) }
+            let above = row_cells(source, table, table.row - 1).len()
+            .Some(select_cell(source, table, table.row - 1, above - 1))
+        },
+        .Below => {
+            if is_last_row { return .Some(add_row_below(source, table, table.column)) }
+            .Some(select_cell(source, table, table.row + 1, table.column))
+        },
+    }
+}
+
+pub fn change_table(document: Document, requested: Selection, change: TableChange) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let .Some(table) = table_caret(document, selection.head) else { return .None }
+    match change {
+        .RowAbove => if table.row == 0 { .None } else { .Some(add_row_above(source, table)) },
+        .RowBelow => .Some(add_row_below(source, table, table.column)),
+        .ColumnBefore => .Some(add_column(source, table, table.column)),
+        .ColumnAfter => .Some(add_column(source, table, table.column + 1)),
+        .RemoveRow => if table.row == 0 { .None } else { .Some(remove_row(source, table)) },
+        .RemoveColumn => if is_only_column(source, table) { .None } else { .Some(remove_column(source, table)) },
+        .Align { alignment } => align_column(source, table, selection, alignment),
+    }
+}
+
+priv fn table_caret(document: Document, position: u64) -> Option<TableCaret> {
+    let near = document.blocks_at(position)
+    let .Some(block) = table_at(near, position) else { return .None }
+    let .Table { alignments, header, rows } = block.content else { return .None }
+    let ranges: Vec<Range> = [header.range]
+    for row in rows {
+        ranges.push(row.range)
+    }
+    for index in 0..ranges.len() {
+        let line = line_containing(document.source(), ranges[index].start)
+        if position < line.start || position > line.end { continue }
+        let column = column_at(split_cells(document.source(), ranges[index]), position)
+        return .Some(TableCaret {
+            delimiter: block.marks[0],
+            rows: move ranges,
+            row: index,
+            column,
+            width: alignments.len(),
+        })
+    }
+    .None
+}
+
+priv fn table_at(blocks: [Block], position: u64) -> Option<view Block> {
+    for index in 0..blocks.len() {
+        if !blocks[index].range.touches(position) { continue }
+        match blocks[index].content {
+            .Table { .. } => return .Some(blocks[index]),
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => {
+                if table_at(inner, position) is .Some(found) { return .Some(found) }
+            },
+            .List { items, .. } => {
+                for item in items {
+                    if table_at(item.blocks, position) is .Some(found) { return .Some(found) }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn column_at(cells: [CellSpan], position: u64) -> u64 {
+    for column in 0..cells.len() {
+        if position <= cells[column].segment.end { return column }
+    }
+    cells.len() - 1
+}
+
+priv fn row_cells(source: str, table: TableCaret, row: u64) -> Vec<CellSpan> {
+    split_cells(source, table.rows[row])
+}
+
+priv fn select_cell(source: str, table: TableCaret, row: u64, column: u64) -> Edit {
+    let cells = row_cells(source, table, row)
+    let cell = cells[std.num.min(column, cells.len() - 1)]
+    Edit { replacements: [], selection: selection_of(cell.content) }
+}
+
+priv fn empty_row(width: u64, column: u64) -> Insertion {
+    let filled = std.num.min(column, width - 1)
+    Insertion {
+        before_caret: "|${std.text.repeat("  |", filled)} ",
+        after_caret: " |${std.text.repeat("  |", width - filled - 1)}",
+    }
+}
+
+priv fn row_prefix(source: str, table: TableCaret) -> str {
+    let line = line_containing(source, table.delimiter.start)
+    source[line.start..table.delimiter.start].clone()
+}
+
+priv fn add_row_below(source: str, table: TableCaret, column: u64) -> Edit {
+    let above = if table.row == 0 { table.delimiter } else { table.rows[table.row] }
+    let end = line_containing(source, above.start).end
+    let row = empty_row(table.width, column)
+    let insertion = Insertion {
+        before_caret: "\n${row_prefix(source, table)}${row.before_caret}",
+        after_caret: row.after_caret.clone(),
+    }
+    insertion_edit(source, Range { start: end, end }, insertion)
+}
+
+priv fn add_row_above(source: str, table: TableCaret) -> Edit {
+    let start = table.rows[table.row].start
+    let row = empty_row(table.width, table.column)
+    let insertion = Insertion {
+        before_caret: row.before_caret.clone(),
+        after_caret: "${row.after_caret}\n${row_prefix(source, table)}",
+    }
+    insertion_edit(source, Range { start, end: start }, insertion)
+}
+
+priv fn remove_row(source: str, table: TableCaret) -> Edit {
+    let above = if table.row == 1 { table.delimiter } else { table.rows[table.row - 1] }
+    let removed = Range {
+        start: line_containing(source, above.start).end,
+        end: line_containing(source, table.rows[table.row].start).end,
+    }
+    let is_last = table.row + 1 == table.rows.len()
+    let neighbour = if !is_last { table.row + 1 } else if table.row == 1 { 0 } else { table.row - 1 }
+    let landing = select_cell(source, table, neighbour, table.column).selection.range().start
+    let replacements: Vec<Replacement> = [Replacement { range: removed, text: "" }]
+    let caret = position_after(replacements, landing)
+    Edit { replacements: move replacements, selection: Selection.caret(caret) }
+}
+
+priv fn table_lines(table: TableCaret) -> Vec<Range> {
+    let lines: Vec<Range> = [table.rows[0], table.delimiter]
+    for index in 1..table.rows.len() {
+        lines.push(table.rows[index])
+    }
+    lines
+}
+
+priv fn add_column(source: str, table: TableCaret, column: u64) -> Edit {
+    let replacements: Vec<Replacement> = []
+    let caret: u64 = 0
+    for line in table_lines(table) {
+        let fill = if line == table.delimiter { "---" } else { "  " }
+        let replacement = new_cell(source, split_cells(source, line), column, fill)
+        if line == table.rows[table.row] {
+            let into_cell: u64 = if replacement.text.starts_with("|") { 2 } else { 1 }
+            caret = position_after(replacements, replacement.range.start) + into_cell
+        }
+        replacements.push(move replacement)
+    }
+    Edit { replacements: move replacements, selection: Selection.caret(caret) }
+}
+
+priv fn new_cell(source: str, cells: [CellSpan], column: u64, fill: str) -> Replacement {
+    if column < cells.len() {
+        let start = cells[column].segment.start
+        let has_leading_pipe = start > 0 && is_pipe_at(source, start - 1)
+        if has_leading_pipe && start == row_end(cells) && !is_pipe_at(source, start) { return insertion_at(start, "${fill}|${fill}|") }
+        let text = if has_leading_pipe { "${fill}|" } else { "|${fill}|" }
+        return Replacement { range: Range { start, end: start }, text }
+    }
+    let end = row_end(cells)
+    if is_pipe_at(source, end) {
+        return Replacement { range: Range { start: end + 1, end: end + 1 }, text: "${fill}|" }
+    }
+    Replacement { range: Range { start: end, end }, text: "|${fill}|" }
+}
+
+priv fn is_pipe_at(source: str, position: u64) -> bool {
+    position < source.len() && source.byte(position) == '|'
+}
+
+priv fn row_end(cells: [CellSpan]) -> u64 {
+    cells[cells.len() - 1].segment.end
+}
+
+priv fn is_only_column(source: str, table: TableCaret) -> bool {
+    row_cells(source, table, table.row).len() == 1 || (table.width == 1 && table.column == 0)
+}
+
+priv fn remove_column(source: str, table: TableCaret) -> Edit {
+    let replacements: Vec<Replacement> = []
+    for line in table_lines(table) {
+        let cells = split_cells(source, line)
+        if table.column >= cells.len() { continue }
+        replacements.push(without_cell(source, cells[table.column].segment))
+    }
+    let cells = row_cells(source, table, table.row)
+    let neighbour = if table.column + 1 < cells.len() { table.column + 1 } else { table.column - 1 }
+    let caret = position_after(replacements, cells[neighbour].content.start)
+    Edit { replacements: move replacements, selection: Selection.caret(caret) }
+}
+
+priv fn without_cell(source: str, segment: Range) -> Replacement {
+    let has_leading_pipe = segment.start > 0 && is_pipe_at(source, segment.start - 1)
+    let has_trailing_pipe = is_pipe_at(source, segment.end)
+    if has_leading_pipe && has_trailing_pipe { return removal(Range { start: segment.start, end: segment.end + 1 }) }
+    Replacement { range: segment, text: if has_leading_pipe || has_trailing_pipe { "" } else { "|" } }
+}
+
+priv fn align_column(source: str, table: TableCaret, selection: Selection, alignment: Alignment) -> Option<Edit> {
+    let cells = split_cells(source, table.delimiter)
+    if table.column >= cells.len() { return .None }
+    let content = cells[table.column].content
+    let count = std.text.count(content.text(source), "-")
+    let dashes = std.text.repeat("-", std.num.max(count, 3))
+    let text = match alignment {
+        .Unset => dashes,
+        .Left => ":${dashes}",
+        .Center => ":${dashes}:",
+        .Right => "${dashes}:",
+    }
+    let replacements: Vec<Replacement> = [Replacement { range: content, text }]
+    let moved = selection_after(replacements, selection)
+    .Some(Edit { replacements: move replacements, selection: moved })
+}

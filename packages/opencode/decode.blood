@@ -1,0 +1,122 @@
+namespace opencode
+
+priv fn model_name(data: std.json.Cursor) -> str fails { std.json.Bad } {
+    let provider = data.field("providerID")?.as_str()?
+    let id = data.field("id")?.as_str()?
+    "$provider/$id"
+}
+
+priv fn session_row(r: Request, data: std.json.Cursor) -> Event fails { std.json.Bad } {
+    let e = response_event(r, .Session)
+    e.session.value = data.field("id")?.as_str()?
+    e.text = data.str_or("title", "Untitled")?
+    e.outcome = data.str_or("outcome", "")?
+    if data.opt_field("time")? is .Some(t) { e.archived = t.opt_field("archived")?.is_some() }
+    if data.opt_field("model")? is .Some(m) { e.model = model_name(m)? }
+    e
+}
+
+priv fn pending(mut e: Event, item: std.json.Cursor) fails { std.json.Bad } {
+    e.session.value = item.field("sessionID")?.as_str()?
+    e.request_id = item.field("id")?.as_str()?
+    if e.kind is .Permission {
+        let action = item.field("action")?.as_str()?
+        let resources = item.field("resources")?.decode<Vec<str>>()?
+        e.text = "$action: ${std.text.join(resources, ", ")}"
+        if item.opt_str("message")? is .Some(message) { e.text.push("\n$message") }
+    } else {
+        e.text = item.field("title")?.as_str()?
+        let fields = item.field("fields")?
+        loop {
+            let .Some(field) = fields.next_elem()? else { break }
+            let key = field.field("key")?.as_str()?
+            let title = field.str_or("title", key)?
+            let kind = field.field("type")?.as_str()?
+            e.text.push("\n$title ($key: $kind)")
+            if field.opt_str("description")? is .Some(detail) { e.text.push(" — $detail") }
+            if field.opt_field("options")? is .Some(values) {
+                let options = values
+                loop {
+                    let .Some(option) = options.next_elem()? else { break }
+                    let value = option.str_or("value", "")?
+                    e.text.push(" · $value")
+                }
+            }
+        }
+    }
+}
+
+priv fn message_rows(r: Request, item: std.json.Cursor, mut rows: Vec<Event>) fails { std.json.Bad } {
+    let e = response_event(r, .Message)
+    e.message_id = item.field("id")?.as_str()?
+    e.role = item.field("type")?.as_str()?
+    if e.role == "user" {
+        e.text = item.field("text")?.as_str()?
+        rows.push(move e)
+    } else if e.role == "assistant" {
+        if item.opt_field("model")? is .Some(m) { e.model = model_name(m)? }
+        let content = item.field("content")?
+        loop {
+            let .Some(part) = content.next_elem()? else { break }
+            if part.field("type")?.as_str()? == "text" {
+                e.text = part.field("text")?.as_str()?
+                rows.push(e.clone())
+            }
+            // Count every part, even reasoning and other non-rendered parts.
+            e.part += 1
+        }
+    }
+}
+
+priv fn decode_rows(r: Request, root: std.json.Cursor, mut reply: Event) -> Vec<Event> fails { std.json.Bad } {
+    let rows: Vec<Event> = []
+    if r.action is .Interrupt {
+        reply.status = if root.field("interrupted")?.as_bool()? { 200 } else { 0 }
+        return rows
+    }
+    let data = root.field("data")?
+    if r.action is .Sessions | .Messages {
+        reply.cursor = root.field("cursor")?.str_or("next", "")?
+    }
+    match r.action {
+        .Create => {
+            let row = session_row(r, data)?
+            reply.session = row.session.clone()
+            rows.push(move row)
+        }
+        .Prompt => reply.message_id = data.field("id")?.as_str()?
+        .Active => loop {
+            let .Some(pair) = data.next_field()? else { break }
+            let e = response_event(r, .Active)
+            let key = std.text.from_utf8_slice(pair.key_raw) ?? continue
+            e.session.value = std.json.decode<str>("\"$key\"")?
+            rows.push(move e)
+        }
+        .Messages => {
+            // The API pages from newest to oldest. Reverse messages, not parts.
+            let page: Vec<std.json.Cursor> = []
+            loop {
+                let .Some(item) = data.next_elem()? else { break }
+                page.push(item)
+            }
+            for i in 0..page.len() { message_rows(r, page[page.len() - i - 1], mut rows)? }
+        }
+        .Sessions | .Models | .Permissions | .Forms => loop {
+            let .Some(item) = data.next_elem()? else { break }
+            if r.action is .Sessions {
+                rows.push(session_row(r, item)?)
+            } else if r.action is .Models {
+                let model = response_event(r, .Model)
+                model.text = item.field("name")?.as_str()?
+                model.model = model_name(item)?
+                rows.push(move model)
+            } else {
+                let e = response_event(r, if r.action is .Forms { .Form } else { .Permission })
+                pending(mut e, item)?
+                if e.session == r.session { rows.push(move e) }
+            }
+        }
+        _ => {}
+    }
+    rows
+}

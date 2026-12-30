@@ -1,0 +1,53 @@
+namespace markdown
+
+priv fn backspace(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, erase_mark(marked.document, marked.selection))
+}
+
+test "Backspace after a heading mark gives the paragraph back" {
+    assert backspace("## ¦Title") == "¦Title"
+}
+
+test "Backspace at the start of an item keeps its text under the item above" {
+    assert backspace("- a\n- ¦b") == "- a\n  ¦b"
+    assert backspace("1. ¦a") == "   ¦a"
+}
+
+test "Backspace at the start of a task removes only its box" {
+    assert backspace("- [ ] ¦a") == "- ¦a"
+}
+
+test "Backspace at the start of a quote leaves one level of it" {
+    assert backspace("> ¦a") == "¦a"
+    assert backspace("> > ¦a") == "> ¦a"
+}
+
+test "Backspace inside text is left to the editor" {
+    assert backspace("- a¦") == "nothing happens"
+    assert backspace("a\n¦b") == "nothing happens"
+    assert backspace("- «a»") == "nothing happens"
+}
+
+test "Backspace in an empty code block removes the block" {
+    assert backspace("a\n\n```rust\n¦\n```\n\nb") == "a\n\n¦\n\nb"
+    assert backspace("```\n\n```¦") == "¦"
+}
+
+test "Backspace never opens a code block that has text" {
+    assert backspace("```\n¦a\n```") == "```\n¦a\n```"
+    assert backspace("```\na\n```¦") == "```\na¦\n```"
+}
+
+test "Backspace on a bare opening fence keeps the code as text" {
+    assert backspace("```¦\na\nb\n```") == "¦a\nb"
+}
+
+test "Backspace on the language of a fence is left to the editor" {
+    assert backspace("```rust¦\na\n```") == "nothing happens"
+}
+
+test "Backspace in a formula written on one line is left to the editor" {
+    assert backspace("$$$$a$$$$¦") == "nothing happens"
+    assert backspace("$$$$¦a$$$$") == "nothing happens"
+}

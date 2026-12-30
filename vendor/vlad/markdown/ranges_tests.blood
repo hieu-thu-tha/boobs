@@ -1,0 +1,109 @@
+namespace markdown
+
+priv struct Coverage { priv ranges: Vec<Range> }
+
+priv fn cover(mut coverage: Coverage, ranges: [Range]) {
+    for range in ranges {
+        coverage.ranges.push(range)
+    }
+}
+
+priv fn cover_lines(mut coverage: Coverage, lines: [CodeLine]) {
+    for line in lines {
+        coverage.ranges.push(line.range)
+    }
+}
+
+priv fn cover_blocks(mut coverage: Coverage, blocks: [Block]) {
+    for block in blocks {
+        cover(mut coverage, block.marks)
+        match block.content {
+            .Paragraph { inlines } | .Heading { inlines, .. } => cover_inlines(mut coverage, inlines),
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => cover_blocks(mut coverage, inner),
+            .List { items, .. } => {
+                for item in items {
+                    cover(mut coverage, item.marks)
+                    if item.task is .Some(task) { coverage.ranges.push(task.range) }
+                    cover_blocks(mut coverage, item.blocks)
+                }
+            },
+            .Table { header, rows, .. } => {
+                cover_row(mut coverage, header)
+                for row in rows {
+                    cover_row(mut coverage, row)
+                }
+            },
+            .Code { lines, .. } | .Mermaid { lines } | .Mathematics { lines } | .Html { lines } | .FrontMatter { lines } => cover_lines(mut coverage, lines),
+            .Rule | .Definition { .. } => {},
+        }
+    }
+}
+
+priv fn cover_row(mut coverage: Coverage, row: TableRow) {
+    cover(mut coverage, row.marks)
+    for cell in row.cells {
+        cover(mut coverage, cell.marks)
+        cover_inlines(mut coverage, cell.inlines)
+    }
+}
+
+priv fn cover_inlines(mut coverage: Coverage, inlines: [Inline]) {
+    for inline in inlines {
+        match inline.content {
+            .Emphasis { inlines: inner }
+            | .Strong { inlines: inner }
+            | .Strike { inlines: inner }
+            | .Highlight { inlines: inner }
+            | .Link { inlines: inner, .. }
+            | .Image { inlines: inner, .. } => {
+                cover(mut coverage, inline.marks)
+                cover_inlines(mut coverage, inner)
+            },
+            .Code { pieces } | .Mathematics { pieces, .. } => {
+                cover(mut coverage, inline.marks)
+                cover(mut coverage, pieces)
+            },
+            .Html { pieces } => cover(mut coverage, pieces),
+            _ => coverage.ranges.push(inline.range),
+        }
+    }
+}
+
+priv fn uncovered_or_repeated(source: str) -> str {
+    let document = parse(source.clone())
+    let coverage = Coverage { ranges: [] }
+    cover_blocks(mut coverage, document.blocks())
+    let seen = Vec.filled<u64>(source.len(), 0)
+    for range in coverage.ranges {
+        for offset in range.start..range.end {
+            seen[offset] += 1
+        }
+    }
+    for offset in 0..source.len() {
+        let is_between_blocks = is_whitespace(source.byte(offset))
+        if seen[offset] > 1 { return "${offset} is covered ${seen[offset]} times" }
+        if seen[offset] == 0 && !is_between_blocks { return "${offset} is not covered" }
+    }
+    ""
+}
+
+test "every written character belongs to exactly one mark or one piece of content" (seed: u64) {
+    let randomness = Randomness { state: seed + 77 }
+    for _ in 0..1500 {
+        let source = random_rich_source(mut randomness, 14)
+        let problem = uncovered_or_repeated(source)
+        assert problem.is_empty() || "${std.text.fmt_quoted(source)}: ${problem}" == ""
+    }
+}
+
+test "the marks of code written over the lines of a quote are kept apart from the marks of the quote" {
+    assert uncovered_or_repeated("> `\na\n> `") == ""
+    assert uncovered_or_repeated("> [a](\n> b)") == ""
+}
+
+test "the marks of a line inside a quote are kept apart from its text" {
+    let source = "> a *b\n> c* d"
+    let document = parse(source.clone())
+    assert document.blocks()[0].marks == [Range { start: 0, end: 2 }, Range { start: 7, end: 9 }]
+    assert uncovered_or_repeated(source) == ""
+}

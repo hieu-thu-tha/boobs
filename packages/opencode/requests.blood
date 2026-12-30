@@ -1,0 +1,148 @@
+namespace opencode
+
+priv fn query(name: str, value: str) -> str {
+    if value.is_empty() { return "" }
+    let result = "?$name="
+    std.url.encode_component(mut result, value)
+    result
+}
+
+priv fn model_ref(name: str) -> str fails { Fault } {
+    let split = name.find("/") ?? 0
+    if split == 0 || split + 1 >= name.len() { fail Fault { text: "Choose a provider and model." } }
+    let provider = std.json.encode(name[0..split])
+    let id = std.json.encode(name[split + 1..name.len()])
+    "{\"providerID\":$provider,\"id\":$id}"
+}
+
+priv fn route(r: Request) -> Call fails { Fault } {
+    match r.action {
+        .Sessions => {
+            let filter = if r.cursor.is_empty() { query("directory", r.directory) } else { query("cursor", r.cursor) }
+            return Call { path: "/api/session$filter" }
+        }
+        .Models => {
+            let filter = query("location%5Bdirectory%5D", r.directory)
+            return Call { path: "/api/model$filter" }
+        }
+        .Active => return Call { path: "/api/session/active" }
+        .Create => {
+            if !std.path.OsPath.from_str(r.directory).is_absolute() {
+                fail Fault { text: "Choose an absolute project directory." }
+            }
+            let directory = std.json.encode(r.directory)
+            let title = std.json.encode(r.text)
+            let model = if r.model.is_empty() { "" } else { ",\"model\":${model_ref(r.model)?}" }
+            return Call {
+                method: .Post, path: "/api/session",
+                body: "{\"location\":{\"directory\":$directory},\"title\":$title$model}"
+            }
+        }
+        _ => {}
+    }
+    if !segment(r.session.value) { fail Fault { text: "Missing or invalid session ID." } }
+    if (r.action is .Allow | .Reject | .Answer) && !segment(r.request_id) {
+        fail Fault { text: "Missing or invalid request ID." }
+    }
+    let path = "/api/session/${r.session.value}"
+    match r.action {
+        .Messages => {
+            let page = if r.cursor.is_empty() { "?order=desc" } else { query("cursor", r.cursor) }
+            Call { path: "$path/message$page" }
+        }
+        .Rename => Call { method: .Patch, path, body: "{\"title\":${std.json.encode(r.text)}}" }
+        .Archive => Call { method: .Patch, path, body: r#"{"archived":true}"# }
+        .Restore => Call { method: .Patch, path, body: r#"{"archived":false}"# }
+        .Prompt => Call { method: .Post, path: "$path/prompt", body: "{\"text\":${std.json.encode(r.text)}}" }
+        .Interrupt => Call { method: .Post, path: "$path/interrupt", body: "{}" }
+        .Permissions => Call { path: "$path/permission" }
+        .Forms => Call { path: "$path/form" }
+        .Allow | .Reject => {
+            let choice = if r.action is .Allow { "once" } else { "reject" }
+            Call { method: .Post, path: "$path/permission/${r.request_id}/reply", body: "{\"decision\":\"$choice\"}" }
+        }
+        .Answer => Call { method: .Post, path: "$path/form/${r.request_id}/reply" }
+        _ => fail Fault { text: "Unsupported action." }
+    }
+}
+
+// For a plain text answer, use the current field key, not the display label
+// or a guessed wire key. More complex forms require an explicit answer map.
+priv fn answer_body(r: Request) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let invalid = Fault { text: "Enter a JSON object keyed by form field." }
+    if r.text.trim().starts_with("{") {
+        let _ = document(r.text) ?? fail invalid
+        return "{\"answer\":${r.text}}"
+    }
+    let details = exchange(r.connection, Call { path: "/api/session/${r.session.value}/form/${r.request_id}" })?
+    let root = document(details.body)?
+    let item = root.field("data") ?? fail malformed()
+    let state = item.field("state") ?? fail malformed()
+    if (item.str_or("sessionID", "") ?? "") != r.session.value ||
+        (item.str_or("id", "") ?? "") != r.request_id ||
+        (state.str_or("status", "") ?? "") != "pending" {
+        fail Fault { text: "Form is no longer pending." }
+    }
+    let fields = item.field("fields") ?? fail malformed()
+    let .Some(field) = fields.next_elem() ?? fail malformed() else { fail invalid }
+    let key = field.str_or("key", "") ?? fail malformed()
+    let field_type = field.str_or("type", "") ?? fail malformed()
+    if key.is_empty() || field_type != "string" || (fields.next_elem() ?? fail malformed()).is_some() { fail invalid }
+    "{\"answer\":{${std.json.encode(key)}:${std.json.encode(r.text)}}}"
+}
+
+priv fn response_event(r: Request, kind: Kind) -> Event {
+    Event {
+        kind, generation: r.connection.generation, action: r.action,
+        session: r.session.clone(), request_id: r.request_id.clone()
+    }
+}
+
+priv fn dispatch(r: Request, output: std.sync.Channel<Event>) -> Event
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    if r.action is .Attach { return attach(r.connection)? }
+    let call = route(r)?
+    if r.action is .Answer { call.body = answer_body(r)? }
+    if r.action is .Prompt && !r.model.is_empty() {
+        let model = model_ref(r.model)?
+        let _ = exchange(r.connection, Call {
+            method: .Post, path: "/api/session/${r.session.value}/model", body: "{\"model\":$model}"
+        })?
+    }
+    let response = exchange(r.connection, call)?
+    let reply = response_event(r, .Reply)
+    reply.status = response.status
+    match r.action {
+        .Rename | .Archive | .Restore | .Allow | .Reject | .Answer => {
+            if response.status != 204 { fail malformed() }
+        }
+        _ => {
+            let root = document(response.body)?
+            let rows = decode_rows(r, root, mut reply) ?? fail malformed()
+            for row in move rows {
+                if output.send(move row).is_err() { break }
+            }
+        }
+    }
+    reply
+}
+
+/// Serve one FIFO. Use independent ordinary and priority queues so a history
+/// fetch cannot hold up Interrupt. The owner closes and releases both channels.
+pub fn requests(input: std.sync.Channel<Request>, output: std.sync.Channel<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let r = input.recv() ?? return
+        let result = dispatch(r, output) catch {
+            err => {
+                let event = response_event(r, .Error)
+                event.status = err.status
+                event.text = if r.action is .Prompt && err.status == 0 {
+                    "Delivery uncertain. Check the session before sending again."
+                } else { err.text.clone() }
+                event
+            }
+        }
+        if output.send(move result).is_err() { return }
+    }
+}

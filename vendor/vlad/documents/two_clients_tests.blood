@@ -1,0 +1,79 @@
+namespace documents
+
+priv struct Peer {
+    priv id: ClientId
+    priv text: Text
+    priv revision: Revision
+    priv unconfirmed: Option<Edit>
+    priv outbox: Vec<Edit>
+    priv inbox: std.VecDeque<Event>
+}
+
+priv struct Event { priv author: ClientId, priv edit: Edit }
+
+priv fn joined_peer(id: ClientId, content: str) -> Peer {
+    Peer {
+        id,
+        text: Text.new(content),
+        revision: Revision { number: 0 },
+        unconfirmed: .None,
+        outbox: [],
+        inbox: std.VecDeque.new(),
+    }
+}
+
+priv fn edit_locally(mut peer: Peer, mut random: std.rand.Rng) fails { MalformedEdit, InvalidPosition } {
+    if peer.unconfirmed.is_some() { return }
+    let edit = Edit.new(peer.revision, random_replacements(mut random, peer.text.to_str()))?
+    if edit.is_empty() { return }
+    peer.text.apply(edit)?
+    peer.outbox.push(edit.clone())
+    peer.unconfirmed = .Some(edit)
+}
+
+priv fn hear_one(mut peer: Peer) fails { InvalidPosition } {
+    let .Some(event) = peer.inbox.pop_front() else { return }
+    peer.revision = if event.edit.is_empty() { event.edit.base() } else { revision_after(event.edit.base()) }
+    if event.author == peer.id {
+        peer.unconfirmed = .None
+        return
+    }
+    let .Some(ours) = peer.unconfirmed.clone() else {
+        peer.text.apply(event.edit)?
+        return
+    }
+    peer.text.apply(event.edit.rebased_over(ours, .Earlier))?
+    peer.unconfirmed = .Some(ours.rebased_over(event.edit, .Later))
+}
+
+priv fn deliver_one(mut document: Document, mut peers: Vec<Peer>, sender: u64) fails { Stale, InvalidPosition } {
+    let .Some(edit) = (try peers[sender].outbox.pop()).ok() else { return }
+    let author = peers[sender].id
+    let applied = document.apply(author, edit)?
+    if applied.is_empty() {
+        peers[sender].inbox.push_back(Event { author, edit: applied })
+        return
+    }
+    for index in 0..peers.len() { peers[index].inbox.push_back(Event { author, edit: applied.clone() }) }
+}
+
+test "two clients that type at once, with messages delayed, end with the same text" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let content = random_text(mut random, 30)
+    let document = opened(content)
+    let peers: Vec<Peer> = [joined_peer(ANA, content), joined_peer(BIA, content)]
+    for _ in 0..1500 {
+        let index = random.below(2)
+        match random.below(3) {
+            0 => edit_locally(mut peers[index], mut random)?,
+            1 => deliver_one(mut document, mut peers, index)?,
+            _ => hear_one(mut peers[index])?,
+        }
+    }
+    for index in 0u64..2 { deliver_one(mut document, mut peers, index)? }
+    for index in 0u64..2 {
+        while !peers[index].inbox.is_empty() { hear_one(mut peers[index])? }
+        assert peers[index].text.to_str() == document.text().to_str()
+    }
+    assert document.revision().number > 100
+}

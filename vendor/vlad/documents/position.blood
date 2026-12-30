@@ -1,0 +1,36 @@
+namespace documents
+
+@derive(Copy, Eq, Ord, Hash, Show) pub struct Position { priv offset: u64 }
+
+@derive(Copy, Eq, Show) pub struct Span { priv first: Position, priv last: Position }
+
+@derive(Copy, Eq, Show) pub struct LineColumn { pub line: u64, pub column: u64 }
+
+@derive(Copy, Eq, Show) pub enum InvalidPosition {
+    BeyondEnd { offset: u64, length: u64 }
+    InsideCharacter { offset: u64 }
+    Reversed { start: u64, end: u64 }
+}
+
+pub fn Position.byte(position: Position) -> u64 { position.offset }
+
+pub fn Span.start(span: Span) -> Position { span.first }
+
+pub fn Span.end(span: Span) -> Position { span.last }
+
+pub fn Span.len(span: Span) -> u64 { span.last.offset - span.first.offset }
+
+pub fn Text.start(_text: Text) -> Position { Position { offset: 0 } }
+
+pub fn Text.end(text: Text) -> Position { Position { offset: text.len() } }
+
+pub fn Text.position(text: Text, byte: u64) -> Position fails { InvalidPosition } {
+    if byte > text.len() { fail .BeyondEnd { offset: byte, length: text.len() } }
+    if !is_character_boundary(text, byte) { fail .InsideCharacter { offset: byte } }
+    Position { offset: byte }
+}
+
+pub fn Text.span(text: Text, start: u64, end: u64) -> Span fails { InvalidPosition } {
+    if start > end { fail .Reversed { start, end } }
+    Span { first: text.position(start)?, last: text.position(end)? }
+}

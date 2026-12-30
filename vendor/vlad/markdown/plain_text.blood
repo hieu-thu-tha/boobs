@@ -1,0 +1,63 @@
+namespace markdown
+
+@derive(Copy, Eq) priv enum HtmlWords { Kept, Dropped }
+
+pub fn plain_text(source: str, inlines: [Inline]) -> str {
+    let text = ""
+    push_plain_text(mut text, source, inlines, .Dropped)
+    text
+}
+
+pub fn alternative_text(source: str, inlines: [Inline]) -> str {
+    let text = ""
+    push_plain_text(mut text, source, inlines, .Kept)
+    text
+}
+
+pub fn code_text(source: str, lines: [CodeLine]) -> str {
+    let text = ""
+    for line in lines {
+        text.push(std.text.repeat(" ", line.padding))
+        text.push(line.range.text(source))
+        text.push("\n")
+    }
+    text
+}
+
+priv fn push_plain_text(mut text: str, source: str, inlines: [Inline], html: HtmlWords) {
+    for inline in inlines {
+        match inline.content {
+            .Text => text.push(inline.range.text(source)),
+            .Escape => text.push(source[inline.range.start + 1..inline.range.end]),
+            .Entity { text: symbol } | .Emoji { text: symbol } => text.push(symbol),
+            .SoftBreak | .HardBreak => text.push("\n"),
+            .Code { pieces } | .Mathematics { pieces, .. } => push_pieces(mut text, source, pieces),
+            .Html { pieces } => if html == .Kept { push_pieces(mut text, source, pieces) },
+            .Emphasis { inlines: inner }
+            | .Strong { inlines: inner }
+            | .Strike { inlines: inner }
+            | .Highlight { inlines: inner }
+            | .Link { inlines: inner, .. } => push_plain_text(mut text, source, inner, html),
+            .Image { inlines: inner, .. } => push_plain_text(mut text, source, inner, .Kept),
+            .Autolink { .. } => text.push(autolink_text(source, inline)),
+            .FootnoteReference { .. } => {},
+        }
+    }
+}
+
+priv fn push_pieces(mut text: str, source: str, pieces: [Range]) {
+    for index in 0..pieces.len() {
+        if index > 0 && !is_escaped_pipe_gap(source, pieces[index - 1].end, pieces[index].start) { text.push(" ") }
+        text.push(pieces[index].text(source))
+    }
+}
+
+priv fn is_escaped_pipe_gap(source: str, from: u64, to: u64) -> bool {
+    from + 1 == to && source.byte(from) == '\\'
+}
+
+priv fn autolink_text(source: str, inline: Inline) -> view str {
+    let start = inline.range.start + (if inline.marks.is_empty() { 0 } else { 1 })
+    let end = inline.range.end - (if inline.marks.is_empty() { 0 } else { 1 })
+    source[start..end]
+}

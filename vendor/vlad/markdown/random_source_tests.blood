@@ -1,0 +1,39 @@
+namespace markdown
+
+priv const FRAGMENTS: [str; 46] = [
+    "a", "b c", " ", "  ", "\n", "\n", "\n\n", "- ", "1. ", "2) ", "> ", "# ", "    ", "\t", "*", "**", "_", "~~", "`",
+    "``", "```", "\n---\n", "\n===\n", "[a]", "(b)", "[", "]", "![", "[a]: /u", "\"t\"", "<b>", "</b>", "<div>",
+    "<!-- c -->", "&amp;", "\\", "|", "\n|-|-|\n", "é", ".", "https://x.y", "[x] y", "\r\n", "+ ", "0", "\n- a\n",
+]
+
+priv const EXTENDED_FRAGMENTS: [str; 22] = [
+    "$$", "$$$$", "\n$$$$\n", "$$x$$", ":tada:", "[^1]", "\n[^1]: note\n", "> [!NOTE]\n", "---\n", "\ntitle: x\n", "\n| a | b |\n|---|:-:|\n",
+    "\\|", "\n```mermaid\n", "me@x.org", "www.x.org", "\r", "[^b", "- [ ] ", "\n    code\n", "\n\n[a]: /v\n\n", "\n\n\n", "<https://x.y>",
+]
+
+@derive(Copy) priv struct Randomness { priv state: u64 }
+
+priv fn next_below(mut randomness: Randomness, limit: u64) -> u64 {
+    randomness.state = (randomness.state * 1103515245 + 12345) % 2147483648
+    (randomness.state / 65536) % limit
+}
+
+priv fn random_source(mut randomness: Randomness, fragments: [str], longest: u64) -> str {
+    let source = ""
+    for _ in 0..next_below(mut randomness, longest) + 1 {
+        source.push(fragments[next_below(mut randomness, fragments.len())])
+    }
+    source
+}
+
+priv fn random_rich_source(mut randomness: Randomness, longest: u64) -> str {
+    let source = ""
+    for _ in 0..next_below(mut randomness, longest) + 1 {
+        if next_below(mut randomness, 3) == 0 {
+            source.push(EXTENDED_FRAGMENTS[next_below(mut randomness, EXTENDED_FRAGMENTS.len())])
+        } else {
+            source.push(FRAGMENTS[next_below(mut randomness, FRAGMENTS.len())])
+        }
+    }
+    source
+}

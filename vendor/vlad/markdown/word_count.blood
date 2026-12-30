@@ -1,0 +1,79 @@
+namespace markdown
+
+pub fn Document.word_count(document: Document) -> u64 {
+    words_in_blocks(document.source(), document.blocks())
+}
+
+priv fn words_in_blocks(source: str, blocks: [Block]) -> u64 {
+    let words: u64 = 0
+    for block in blocks {
+        words += match block.content {
+            .Paragraph { inlines } | .Heading { inlines, .. } => words_in(plain_text(source, inlines)),
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => words_in_blocks(source, inner),
+            .List { items, .. } => words_in_items(source, items),
+            .Table { header, rows, .. } => words_in_table(source, header, rows),
+            .Code { lines, .. } => words_in(code_text(source, lines)),
+            _ => 0,
+        }
+    }
+    words
+}
+
+priv fn words_in_items(source: str, items: [ListItem]) -> u64 {
+    let words: u64 = 0
+    for item in items {
+        words += words_in_blocks(source, item.blocks)
+    }
+    words
+}
+
+priv fn words_in_table(source: str, header: TableRow, rows: [TableRow]) -> u64 {
+    let words = words_in_row(source, header)
+    for row in rows {
+        words += words_in_row(source, row)
+    }
+    words
+}
+
+priv fn words_in_row(source: str, row: TableRow) -> u64 {
+    let words: u64 = 0
+    for cell in row.cells {
+        words += words_in(plain_text(source, cell.inlines))
+    }
+    words
+}
+
+priv fn words_in(text: str) -> u64 {
+    let words: u64 = 0
+    let is_inside_word = false
+    let position: u64 = 0
+    while position < text.len() {
+        let decoded = std.text.decode_char(text, position)
+        let scalar: u32 = decoded.c
+        let next = position + decoded.len
+        if is_counted_alone(scalar) {
+            words += 1
+            is_inside_word = false
+        } else if class_of(scalar) == .Word {
+            if !is_inside_word { words += 1 }
+            is_inside_word = true
+        } else {
+            is_inside_word = is_inside_word && joins_word(text, scalar, position, next)
+        }
+        position = next
+    }
+    words
+}
+
+priv fn joins_word(text: str, scalar: u32, position: u64, next: u64) -> bool {
+    if class_before(text, position) != .Word || class_at(text, next) != .Word { return false }
+    if scalar == '\'' || scalar == '-' || scalar == 0x2019 || scalar == '_' { return true }
+    let is_between_digits = std.text.is_ascii_digit(text.byte(position - 1)) && std.text.is_ascii_digit(text.byte(next))
+    (scalar == '.' || scalar == ',') && is_between_digits
+}
+
+priv fn is_counted_alone(scalar: u32) -> bool {
+    (scalar >= 0x3040 && scalar <= 0x30ff) || (scalar >= 0x3400 && scalar <= 0x4dbf)
+        || (scalar >= 0x4e00 && scalar <= 0x9fff) || (scalar >= 0xac00 && scalar <= 0xd7af)
+        || (scalar >= 0xf900 && scalar <= 0xfaff) || (scalar >= 0x20000 && scalar <= 0x3ffff)
+}

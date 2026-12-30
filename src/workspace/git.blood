@@ -1,0 +1,100 @@
+namespace boobs.workspace
+
+priv const MAX_DIFF: u64 = 1048576
+priv const MAX_STATUS: u64 = 262144
+
+priv fn git_command(root: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let command = std.sys.command("git")
+    command.args = ["--no-pager", "-C", root.clone(), "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
+    for arg in args { command.args.push(arg.clone()) }
+    let null_path = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+    let env: Vec<str> = [
+        "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=$null_path",
+        "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="
+    ]
+    for key in ["PATH", "SystemRoot"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    command.env = .Some(env)
+    command.timeout_ns = 3000000000
+    command
+}
+
+priv fn git(root: str, args: Vec<str>, limit: u64, no_index: bool = false) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let command = git_command(root, args)
+    let result = std.sys.run_bytes(command, limit) ?? fail Problem { message: "Cannot run Git." }
+    if result.timed_out { fail Problem { message: "Git timed out." } }
+    if result.truncated { fail Problem { message: "Git output exceeds the preview limit." } }
+    // --no-index uses exit 1 for a successful comparison with differences.
+    if result.status != .Code(0) && !(no_index && result.status == .Code(1)) {
+        fail Problem { message: "Cannot inspect this Git working tree." }
+    }
+    std.text.from_utf8(result.stdout) ?? fail Problem { message: "Git output is not UTF-8." }
+}
+
+priv fn tracked(root: str, initial: bool, mut event: Event)
+    needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let args: Vec<str> = ["diff", "--relative", "--no-ext-diff", "--no-textconv", "--no-color"]
+    args.push(if initial { "--cached" } else { "HEAD" })
+    args.push("--")
+    args.push(".")
+    event.text = git(root, args, MAX_DIFF)?
+    // An unborn branch has no HEAD. Show the index additions and any further
+    // changes to them instead of omitting the first project's tracked files.
+    if initial && !event.text.is_empty() {
+        if event.text.len() >= MAX_DIFF { fail Problem { message: "Diff preview limit reached." } }
+        event.text.push(git(root, ["diff", "--relative", "--no-ext-diff", "--no-textconv", "--no-color", "--", "."],
+            MAX_DIFF - event.text.len())?)
+    }
+}
+
+priv fn untracked(root: str, mut event: Event)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    // ls-files returns names relative to the selected directory, even when
+    // status reports paths from a parent repository. NUL preserves newlines.
+    let names = git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], MAX_STATUS)?
+    let count: u64 = 0
+    for name in names.split("\x00") {
+        if name.is_empty() { continue }
+        if count >= 24 || event.text.len() >= MAX_DIFF {
+            event.text.push("\n[Untracked preview limit reached.]\n")
+            break
+        }
+        count += 1
+        let path = std.path.join_in(std.path.host_flavor(), root, name)
+        let info = std.sys.Fs.lstat(path) ?? continue
+        if !(info.kind is .File) || info.len > MAX_DIFF - event.text.len() {
+            event.text.push("\n[Large or non-regular untracked file omitted.]\n")
+            continue
+        }
+        let patch = git(root, [
+            "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color",
+            "--", "/dev/null", name.clone()
+        ], MAX_DIFF - event.text.len(), true)?
+        event.text.push(patch)
+    }
+}
+
+priv fn changes(root: str, mut event: Event) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let dir = resolve(root)?
+    let state = git(dir, ["status", "--porcelain=v1", "--branch", "--untracked-files=all", "--", "."], MAX_STATUS)?
+    let lines = state.split_once("\n") ?? fail Problem { message: "Missing Git branch information." }
+    let header = lines.before
+    let initial = header.starts_with("## No commits yet on ")
+    if initial {
+        event.branch = header["## No commits yet on ".len()..header.len()].clone()
+    } else if header.starts_with("## ") {
+        let end = header.find("...") ?? header.len()
+        event.branch = header[3..end].clone()
+    }
+    event.status = lines.after
+    if event.status.is_empty() { return }
+    // A failure rendering a patch must not hide an otherwise valid status.
+    try {
+        tracked(dir, initial, mut event)?
+        if event.status.contains("?? ") { untracked(dir, mut event)? }
+    } catch {
+        Problem { message } => event.text.push("\n[Incomplete diff: $message]\n"),
+    }
+}

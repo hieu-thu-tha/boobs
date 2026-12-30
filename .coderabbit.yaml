@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  auto_review:
+    enabled: true
+    drafts: true
+    base_branches: [".*"]
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+  path_instructions:
+    - path: "src/**/*.blood"
+      instructions: |
+        Check Blood ownership and effects, UI responsiveness, bounded queue retries,
+        session-specific Stop priority, pending saves on shutdown, and camera consent.
+    - path: "packages/opencode/**/*.blood"
+      instructions: |
+        Check loopback validation, credential handling, SSE framing and generation
+        isolation. Keep this client independent of the UI.

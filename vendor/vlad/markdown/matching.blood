@@ -1,0 +1,90 @@
+namespace markdown
+
+@derive(Copy) priv enum Matching {
+    Open { depth: u64, cursor: Cursor }
+    LineConsumed
+}
+
+@derive(Copy) priv enum Continuation {
+    Continues { cursor: Cursor }
+    Ends
+    ClosesHere
+}
+
+priv fn match_open_nodes(mut scan: Scan, source: [u8], line: Line) -> Matching {
+    let cursor = cursor_at(line)
+    let depth: u64 = 1
+    while depth < scan.open.len() {
+        match continue_node(mut scan.nodes[scan.open[depth]], source, cursor) {
+            .Continues(after) => { cursor = after },
+            .Ends => return .Open { depth, cursor },
+            .ClosesHere => {
+                close_to_depth(mut scan, source, depth)
+                return .LineConsumed
+            },
+        }
+        depth += 1
+    }
+    .Open { depth, cursor }
+}
+
+priv fn continue_node(mut node: Node, source: [u8], cursor: Cursor) -> Continuation {
+    let blank = is_blank_from(source, cursor)
+    match node.kind {
+        .Root | .List { .. } | .FrontMatter => .Continues(cursor),
+        .Quote => continue_quote(mut node, source, cursor),
+        .Item { content_columns } => continue_item(node, source, cursor, content_columns),
+        .Footnote { .. } => continue_item(node, source, cursor, CODE_INDENTATION),
+        .Fenced { character, length, indentation: opening, .. } => {
+            if closing_fence(source, cursor, character, length) is .Some(mark) {
+                node.marks.push(mark)
+                node.end = mark.end
+                return .ClosesHere
+            }
+            let columns = std.num.min(indentation(source, cursor).columns, opening)
+            .Continues(past_columns(source, cursor, columns))
+        },
+        .Indented => {
+            if indentation(source, cursor).columns >= CODE_INDENTATION {
+                return .Continues(past_columns(source, cursor, CODE_INDENTATION))
+            }
+            if blank { .Continues(past_indentation(source, cursor)) } else { .Ends }
+        },
+        .Html { ending } => if blank && ending == .BlankLine { .Ends } else { .Continues(cursor) },
+        .Paragraph | .Mathematics | .Table => if blank { .Ends } else { .Continues(cursor) },
+        .Heading { .. } | .Rule | .Definition { .. } => .Ends,
+    }
+}
+
+priv fn continue_quote(mut node: Node, source: [u8], cursor: Cursor) -> Continuation {
+    let .Some(mark) = quote_mark(source, cursor) else { return .Ends }
+    node.marks.push(mark.range)
+    .Continues(mark.after)
+}
+
+@derive(Copy) priv struct QuoteMark { priv range: Range, priv after: Cursor }
+
+priv fn quote_mark(source: [u8], cursor: Cursor) -> Option<QuoteMark> {
+    let found = indentation(source, cursor)
+    if found.columns >= CODE_INDENTATION || found.offset >= cursor.line.end { return .None }
+    if source[found.offset] != '>' { return .None }
+    let after = past_optional_space(source, past_bytes(past_indentation(source, cursor), 1))
+    .Some(QuoteMark { range: Range { start: found.offset, end: after.offset }, after })
+}
+
+priv fn continue_item(node: Node, source: [u8], cursor: Cursor, columns: u64) -> Continuation {
+    if is_blank_from(source, cursor) {
+        return if node.children.is_empty() { .Ends } else { .Continues(past_indentation(source, cursor)) }
+    }
+    if indentation(source, cursor).columns < columns { return .Ends }
+    .Continues(past_columns(source, cursor, columns))
+}
+
+priv fn closing_fence(source: [u8], cursor: Cursor, character: u8, length: u64) -> Option<Range> {
+    let found = indentation(source, cursor)
+    if found.columns >= CODE_INDENTATION { return .None }
+    let end = run_end(source, found.offset, cursor.line.end, character)
+    if end - found.offset < length { return .None }
+    if after_spacing(source, end, cursor.line.end) < cursor.line.end { return .None }
+    .Some(Range { start: found.offset, end })
+}

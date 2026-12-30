@@ -1,0 +1,44 @@
+namespace documents
+
+priv const PIECES: [str; 12] = ["a", "b", "ç", "ã", "é", " ", "\n", "\r\n", "🇧🇷", "👩‍💻", "palavra", "— longo trecho —"]
+
+priv fn random_text(mut random: std.rand.Rng, pieces: u64) -> str {
+    let content = ""
+    for _ in 0..pieces { content.push(PIECES[random.below(PIECES.len())]) }
+    content
+}
+
+priv fn random_boundary(mut random: std.rand.Rng, content: str, from: u64) -> u64 {
+    let reach = std.num.min(content.len() - from, 40) + 1
+    let offset = if random.below(4) == 0 {
+        from + random.below(content.len() - from + 1)
+    } else {
+        from + random.below(reach)
+    }
+    std.num.max(content.floor_char_boundary(offset), from)
+}
+
+priv fn random_replacements(mut random: std.rand.Rng, content: str) -> Vec<Replacement> {
+    let replacements: Vec<Replacement> = []
+    let from: u64 = 0
+    for _ in 0..=random.below(4) {
+        let start = random_boundary(mut random, content, from)
+        let end = if random.below(2) == 0 { start } else { random_boundary(mut random, content, start) }
+        let pieces = random.below(4)
+        replacements.push(Replacement { start, end, text: random_text(mut random, pieces) })
+        from = end
+    }
+    replacements
+}
+
+priv fn replaced_in(content: str, replacements: [Replacement]) -> str {
+    let result = ""
+    let at: u64 = 0
+    for replacement in replacements {
+        result.push(content[at..replacement.start])
+        result.push(replacement.text)
+        at = replacement.end
+    }
+    result.push(content[at..content.len()])
+    result
+}

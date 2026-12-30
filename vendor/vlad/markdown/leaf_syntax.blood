@@ -1,0 +1,126 @@
+namespace markdown
+
+priv const LONGEST_NUMBER: u64 = 9
+priv const WIDEST_ITEM_GAP: u64 = 4
+
+@derive(Copy) priv struct AtxHeading {
+    priv level: HeadingLevel
+    priv opening: Range
+    priv content: Range
+    priv closing: Option<Range>
+}
+
+priv fn atx_heading(source: [u8], start: Cursor) -> Option<AtxHeading> {
+    let end = start.line.end
+    let marks_end = run_end(source, start.offset, end, '#')
+    let count = marks_end - start.offset
+    let .Some(level) = HeadingLevel.check(count) else { return .None }
+    if marks_end < end && !is_spacing(source[marks_end]) { return .None }
+    let content = trimmed(source, Range { start: marks_end, end })
+    let opening = Range { start: start.offset, end: content.start }
+    let hashes = content.end
+    while hashes > content.start && source[hashes - 1] == '#' {
+        hashes -= 1
+    }
+    let has_closing = hashes < content.end && (hashes == content.start || is_spacing(source[hashes - 1]))
+    if !has_closing { return .Some(AtxHeading { level, opening, content, closing: .None }) }
+    let text_end = before_spacing(source, content.start, hashes)
+    let closing = Range { start: text_end, end: content.end }
+    .Some(AtxHeading { level, opening, content: Range { start: content.start, end: text_end }, closing: .Some(closing) })
+}
+
+priv fn opening_fence(source: [u8], start: Cursor, columns: u64) -> Option<NodeKind> {
+    if start.offset >= start.line.end { return .None }
+    let character = source[start.offset]
+    if character != '`' && character != '~' { return .None }
+    let end = run_end(source, start.offset, start.line.end, character)
+    let length = end - start.offset
+    if length < 3 { return .None }
+    let information = trimmed(source, Range { start: end, end: start.line.end })
+    if character == '`' && std.bytes.find_byte(source, end, start.line.end, '`') < start.line.end { return .None }
+    .Some(.Fenced { character, length, indentation: columns, information })
+}
+
+@derive(Copy) priv struct SetextUnderline { priv level: HeadingLevel, priv range: Range }
+
+priv fn setext_underline(source: [u8], start: Cursor) -> Option<SetextUnderline> {
+    if start.offset >= start.line.end { return .None }
+    let character = source[start.offset]
+    if character != '=' && character != '-' { return .None }
+    let end = run_end(source, start.offset, start.line.end, character)
+    if after_spacing(source, end, start.line.end) < start.line.end { return .None }
+    let level: HeadingLevel = if character == '=' { HeadingLevel(1) } else { HeadingLevel(2) }
+    .Some(SetextUnderline { level, range: Range { start: start.offset, end } })
+}
+
+priv fn rule_range(source: [u8], start: Cursor) -> Option<Range> {
+    if start.offset >= start.line.end { return .None }
+    let character = source[start.offset]
+    if character != '*' && character != '-' && character != '_' { return .None }
+    let count: u64 = 0
+    let end = start.offset
+    for offset in start.offset..start.line.end {
+        if source[offset] == character {
+            count += 1
+            end = offset + 1
+        } else if !is_spacing(source[offset]) {
+            return .None
+        }
+    }
+    if count < 3 { .None } else { .Some(Range { start: start.offset, end }) }
+}
+
+priv struct ItemMarker {
+    priv marker: ListMarker
+    priv width: u64
+    priv range: Range
+    priv after: Cursor
+}
+
+priv fn continues_list(list: ListMarker, item: ListMarker) -> bool {
+    (list.numbering is .Bullet) == (item.numbering is .Bullet) && list.delimiter == item.delimiter
+}
+
+priv fn item_marker(source: [u8], start: Cursor, interrupts_paragraph: bool) -> Option<ItemMarker> {
+    let .Some((marker, end)) = list_marker(source, start) else { return .None }
+    if end < start.line.end && !is_spacing(source[end]) { return .None }
+    let blank = after_spacing(source, end, start.line.end) == start.line.end
+    if interrupts_paragraph && (blank || !can_interrupt(marker)) { return .None }
+    let marker_width = end - start.offset
+    let after_marker = past_bytes(start, marker_width)
+    let gap = indentation(source, after_marker).columns
+    if blank || gap > WIDEST_ITEM_GAP {
+        let after = past_optional_space(source, after_marker)
+        let range = Range { start: start.offset, end: if blank { end } else { after.offset } }
+        return .Some(ItemMarker { marker, width: marker_width + 1, range, after })
+    }
+    let after = past_indentation(source, after_marker)
+    let range = Range { start: start.offset, end: after.offset }
+    .Some(ItemMarker { marker, width: marker_width + gap, range, after })
+}
+
+priv fn can_interrupt(marker: ListMarker) -> bool {
+    match marker.numbering {
+        .Bullet => true,
+        .Ordered(first) => first == 1,
+    }
+}
+
+priv fn list_marker(source: [u8], start: Cursor) -> Option<(ListMarker, u64)> {
+    let end = start.line.end
+    if start.offset >= end { return .None }
+    let first = source[start.offset]
+    if first == '-' || first == '*' || first == '+' {
+        return .Some((ListMarker { numbering: .Bullet, delimiter: first }, start.offset + 1))
+    }
+    let digits_end = start.offset
+    let number: u64 = 0
+    while digits_end < end && std.text.is_ascii_digit(source[digits_end]) && digits_end - start.offset < LONGEST_NUMBER {
+        number = number * 10 + (source[digits_end] - '0').to_u64()
+        digits_end += 1
+    }
+    if digits_end == start.offset || digits_end >= end { return .None }
+    let delimiter = source[digits_end]
+    if delimiter != '.' && delimiter != ')' { return .None }
+    .Some((ListMarker { numbering: .Ordered(number), delimiter }, digits_end + 1))
+}

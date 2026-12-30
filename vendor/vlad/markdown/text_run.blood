@@ -1,0 +1,57 @@
+namespace markdown
+
+@derive(Copy, Eq) priv enum TextRunKind { Paragraph, Heading { level: HeadingLevel }, Cell }
+
+priv struct TextRun {
+    priv kind: TextRunKind
+    priv range: Range
+    priv marks: Vec<Range>
+    priv inlines: Vec<Inline>
+}
+
+priv fn text_runs(document: Document, range: Range) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    collect_text_runs(mut runs, document.blocks_touching(range), range)
+    runs
+}
+
+priv fn collect_text_runs(mut runs: Vec<TextRun>, blocks: [Block], range: Range) {
+    for block in blocks {
+        if !overlaps(block.range, range) { continue }
+        match block.content {
+            .Paragraph { inlines } => runs.push(text_run(.Paragraph, block.range, block.marks, inlines)),
+            .Heading { level, inlines } => runs.push(text_run(.Heading { level }, block.range, block.marks, inlines)),
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => collect_text_runs(mut runs, inner, range),
+            .List { items, .. } => {
+                for item in items {
+                    collect_text_runs(mut runs, item.blocks, range)
+                }
+            },
+            .Table { header, rows, .. } => {
+                collect_cells(mut runs, header, range)
+                for row in rows {
+                    collect_cells(mut runs, row, range)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn collect_cells(mut runs: Vec<TextRun>, row: TableRow, range: Range) {
+    for cell in row.cells {
+        if overlaps(cell.range, range) { runs.push(text_run(.Cell, cell.range, cell.marks, cell.inlines)) }
+    }
+}
+
+priv fn text_run(kind: TextRunKind, range: Range, marks: [Range], inlines: [Inline]) -> TextRun {
+    TextRun { kind, range, marks: marks.to_vec(), inlines: inlines.to_vec() }
+}
+
+priv fn overlaps(range: Range, other: Range) -> bool {
+    range.start <= other.end && other.start <= range.end
+}
+
+priv fn encloses(range: Range, other: Range) -> bool {
+    range.start <= other.start && other.end <= range.end
+}

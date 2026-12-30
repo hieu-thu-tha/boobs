@@ -1,0 +1,193 @@
+namespace markdown
+
+priv const TABLE_FRAGMENTS: [str; 34] = [
+    "\n| a | b |\n|---|---|\n| c | d |\n", "\na | b\n-|:-:\nc | d", "\n|a|\n|-|\n|", "| a | b | c |\n|-|-|-|\n||\n", "\n> | a | b |\n> |---|---|\n> | c |\n",
+    "\n- | a | b |\n  |---|---|\n  | c | d |\n", "\n- a | b\n  -|-\n  c\n", "\n1. > a | b\n   > -|-\n   > |\n", "|", "||", "\n|\n", "\n||\n", "\n| | |\n", "\\|", "\\", "`", "`|`",
+    "é", "日本", "🎉", "👩‍👩‍👧", "\n", "\n\n", "> ", "\n> ", "- ", "\n- ", "\n  ", "\n   > ", "1. ", "**", "a", " ", "\t",
+]
+
+@derive(Copy) priv enum LineEndings { Unix, Windows }
+
+priv fn with_line_endings(source: str, endings: LineEndings) -> str {
+    match endings {
+        .Unix => source.clone(),
+        .Windows => source.replace("\r\n", "\n").replace("\n", "\r\n"),
+    }
+}
+
+priv fn random_editable_source(mut randomness: Randomness) -> str {
+    let source = if next_below(mut randomness, 3) == 0 { random_rich_source(mut randomness, 16) } else { random_source(mut randomness, TABLE_FRAGMENTS, 10) }
+    with_line_endings(source, if next_below(mut randomness, 3) == 0 { .Windows } else { .Unix })
+}
+
+priv fn random_position(mut randomness: Randomness, source: str) -> u64 {
+    source.floor_char_boundary(next_below(mut randomness, source.len() + 1))
+}
+
+priv fn random_selection(mut randomness: Randomness, source: str) -> Selection {
+    let head = random_position(mut randomness, source)
+    if next_below(mut randomness, 3) > 0 { return Selection.caret(head) }
+    Selection { anchor: random_position(mut randomness, source), head }
+}
+
+priv fn letters(text: str) -> Vec<std.text.Char> {
+    let found: Vec<std.text.Char> = []
+    for letter in text.chars() {
+        let is_written = (letter >= 'a' && letter <= 'z' && letter != 'x') || letter >= 0x80
+        if is_written { found.push(letter) }
+    }
+    found
+}
+
+priv fn keeps_in_order(result: str, wanted: [std.text.Char]) -> bool {
+    let next: u64 = 0
+    for letter in letters(result) {
+        if next < wanted.len() && wanted[next] == letter { next += 1 }
+    }
+    next == wanted.len()
+}
+
+priv fn result_of(source: str, edit: Edit) -> str {
+    let document = parse(source.clone())
+    document.apply(edit) catch { InvalidRange { .. } => return "the edit is refused" }
+    document.source().to_owned()
+}
+
+priv fn arranging_edits(document: Document, selection: Selection) -> Vec<Option<Edit>> {
+    let edits: Vec<Option<Edit>> = []
+    for nesting in [Nesting.Deeper, Nesting.Shallower] {
+        edits.push(change_nesting(document, selection, nesting))
+    }
+    for format in [Format.Strong, Format.Emphasis, Format.Strike, Format.Highlight, Format.Code] {
+        edits.push(toggle_format(document, selection, format))
+    }
+    for step in [TableStep.Next, TableStep.Previous, TableStep.Below] {
+        edits.push(move_in_table(document, selection, step))
+    }
+    for change in [TableChange.RowAbove, TableChange.RowBelow, TableChange.ColumnBefore, TableChange.ColumnAfter, TableChange.Align { alignment: .Center }, TableChange.Align { alignment: .Unset }] {
+        edits.push(change_table(document, selection, change))
+    }
+    edits.push(toggle_heading(document, selection, HeadingLevel(2)))
+    edits.push(toggle_task(document, selection))
+    edits
+}
+
+priv fn writing_edits(document: Document, selection: Selection) -> Vec<Option<Edit>> {
+    let edits: Vec<Option<Edit>> = []
+    for style in [LineBreak.Paragraph, LineBreak.Line, LineBreak.Continuation] {
+        edits.push(break_line(document, selection, style))
+    }
+    for template in [BlockTemplate.Quote, BlockTemplate.OrderedList, BlockTemplate.Mathematics, BlockTemplate.Rule, BlockTemplate.Table { columns: TableSize(2), rows: TableSize(1) }] {
+        edits.push(insert_block(document, selection, template))
+    }
+    edits
+}
+
+test "an edit that arranges text never loses a letter of it" (seed: u64) {
+    let randomness = Randomness { state: seed + 41 }
+    let tried: u64 = 0
+    for _ in 0..300 {
+        let source = random_editable_source(mut randomness)
+        let selection = random_selection(mut randomness, source)
+        let edits = arranging_edits(parse(source.clone()), selection)
+        for index in 0..edits.len() {
+            let .Some(edit) = edits[index] else { continue }
+            tried += 1
+            let result = result_of(source, edit)
+            let is_kept = keeps_in_order(result, letters(source))
+            assert is_kept || "${index} ${std.text.fmt_quoted(source)} ${selection}" == std.text.fmt_quoted(result)
+        }
+    }
+    assert tried > 0
+}
+
+test "an edit that writes over a selection never loses a letter outside it" (seed: u64) {
+    let randomness = Randomness { state: seed + 43 }
+    let tried: u64 = 0
+    for _ in 0..300 {
+        let source = random_editable_source(mut randomness)
+        let selection = random_selection(mut randomness, source)
+        let range = selection.range()
+        let outside = letters(source[..range.start])
+        outside.append_move(letters(source[range.end..]))
+        let edits = writing_edits(parse(source.clone()), selection)
+        for index in 0..edits.len() {
+            let .Some(edit) = edits[index] else { continue }
+            tried += 1
+            let result = result_of(source, edit)
+            let is_kept = keeps_in_order(result, outside)
+            assert is_kept || "${index} ${std.text.fmt_quoted(source)} ${selection}" == std.text.fmt_quoted(result)
+        }
+    }
+    assert tried > 0
+}
+
+@derive(Copy, Eq, Show) priv struct TableShape { priv columns: u64, priv rows: u64 }
+
+priv fn shape_at(source: str, position: u64) -> Option<TableShape> {
+    let document = parse(source.clone())
+    let near = document.blocks_at(position)
+    let .Some(block) = table_at(near, position) else { return .None }
+    let .Table { alignments, rows, .. } = block.content else { return .None }
+    .Some(TableShape { columns: alignments.len(), rows: rows.len() })
+}
+
+priv fn shape_after(shape: TableShape, change: TableChange) -> TableShape {
+    match change {
+        .RowAbove | .RowBelow => TableShape { rows: shape.rows + 1, ..shape },
+        .ColumnBefore | .ColumnAfter => TableShape { columns: shape.columns + 1, ..shape },
+        .RemoveRow => TableShape { rows: shape.rows - 1, ..shape },
+        .RemoveColumn => TableShape { columns: shape.columns - 1, ..shape },
+        .Align { .. } => shape,
+    }
+}
+
+test "a changed table is still a table, one row or column larger or smaller" (seed: u64) {
+    let randomness = Randomness { state: seed + 47 }
+    let tried: u64 = 0
+    for _ in 0..300 {
+        let source = random_editable_source(mut randomness)
+        let head = settled_position(source, random_position(mut randomness, source))
+        let document = parse(source.clone())
+        let .Some(table) = table_caret(document, head) else { continue }
+        let .Some(shape) = shape_at(source, head) else { continue }
+        for change in [TableChange.RowAbove, TableChange.RowBelow, TableChange.ColumnBefore, TableChange.ColumnAfter, TableChange.RemoveRow, TableChange.RemoveColumn, TableChange.Align { alignment: .Left }] {
+            let is_beyond_header = table.column >= table.width && change is .ColumnBefore | .ColumnAfter | .RemoveColumn | .Align { .. }
+            if is_beyond_header { continue }
+            let .Some(edit) = change_table(document, Selection.caret(head), change) else { continue }
+            tried += 1
+            let result = result_of(source, edit)
+            let changed = shape_at(result, edit.selection.head)
+            assert changed == .Some(shape_after(shape, change)) || "${change} ${std.text.fmt_quoted(source)} ${head}" == "${std.text.fmt_quoted(result)} ${changed}"
+        }
+    }
+    assert tried > 0
+}
+
+priv fn random_edit(mut randomness: Randomness, document: Document) -> Edit {
+    let source = document.source()
+    let selection = random_selection(mut randomness, source)
+    let proposed = every_edit(document, selection)
+    proposed.push(erase_mark(document, selection))
+    let chosen = next_below(mut randomness, proposed.len() * 2)
+    if chosen < proposed.len() && proposed[chosen] is .Some(edit) { return edit.clone() }
+    let written = if next_below(mut randomness, 3) == 0 { "" } else { TABLE_FRAGMENTS[next_below(mut randomness, TABLE_FRAGMENTS.len())] }
+    let range = settled(source, selection).range()
+    let caret = Selection.caret(range.start + written.len())
+    Edit { replacements: [Replacement { range, text: written }], selection: caret }
+}
+
+test "a document edited many times in a row equals the same text parsed whole" (seed: u64) {
+    let randomness = Randomness { state: seed + 53 }
+    for _ in 0..12 {
+        let document = parse(random_editable_source(mut randomness))
+        for _ in 0..25 {
+            let before = document.source().to_owned()
+            let edit = random_edit(mut randomness, document)
+            assert problem_with(before, edit) == "" || "${std.text.fmt_quoted(before)}" == "${edit}"
+            document.apply(edit)?
+            assert same_as_whole(document) || "${std.text.fmt_quoted(before)}" == "${edit}"
+            if document.source().len() > 600 { break }
+        }
+    }
+}

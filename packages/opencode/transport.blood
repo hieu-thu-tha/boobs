@@ -1,0 +1,159 @@
+namespace opencode
+
+// No DNS: even an unexpected host cannot resolve to a remote address.
+priv layer Loopback: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "127.0.0.1" { return ["127.0.0.1"] }
+        if host == "[::1]" || host == "::1" { return ["::1"] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv struct Fault {
+    priv status: u64 = 0
+    priv text: str
+    priv transient: bool = false
+}
+
+priv struct Endpoint {
+    priv base: str
+    priv redemption: str = ""
+}
+
+priv fn segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 512 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' ||
+            b == '-' || b == '_' || b == '.' || b == '~') { return false }
+    }
+    true
+}
+
+// Parse a small allowlist instead of accepting general URL syntax and then
+// trying to remove userinfo, alternate encodings, dot segments, queries, etc.
+priv fn endpoint(raw: str) -> Endpoint fails { Fault } {
+    let invalid = Fault { text: "Use a loopback HTTP URL with a port or an OpenCode pairing link." }
+    if raw.len() > 1024 { fail invalid }
+    let url = raw.trim()
+    let prefix = if url.starts_with("http://127.0.0.1:") { "http://127.0.0.1:" }
+        else if url.starts_with("http://localhost:") { "http://localhost:" }
+        else if url.starts_with("http://[::1]:") { "http://[::1]:" }
+        else { fail invalid }
+    let first = prefix.len()
+    let end = url.find_from("/", first) ?? url.len()
+    if end <= first || end - first > 5 { fail invalid }
+    for i in first..end {
+        if url.byte(i) < '0' || url.byte(i) > '9' { fail invalid }
+    }
+    let port = std.num.parse_u64(url[first..end]) ?? 0
+    if port == 0 || port > 65535 { fail invalid }
+    let base = if prefix == "http://[::1]:" { "http://[::1]:$port" } else { "http://127.0.0.1:$port" }
+    let path = url[end..url.len()]
+    if path.is_empty() || path == "/" { return Endpoint { base } }
+    let connect = "/auth/connect/"
+    if !path.starts_with(connect) || !segment(path[connect.len()..path.len()]) { fail invalid }
+    Endpoint { base, redemption: path.clone() }
+}
+
+priv fn http_error(status: u64) -> Fault {
+    let text = if status == 401 || status == 403 { "OpenCode rejected authentication. Pair again." }
+        else if status == 503 { "OpenCode is not ready." }
+        else if status >= 300 && status < 400 { "OpenCode redirect refused." }
+        else { "OpenCode request failed (HTTP $status)." }
+    Fault { status, text, transient: status == 503 }
+}
+
+priv fn malformed() -> Fault {
+    Fault { text: "Unexpected OpenCode response." }
+}
+
+priv fn document(text: str) -> std.json.Cursor fails { Fault } {
+    let src = std.json.Cursor.new(text)
+    src.skip_value() ?? fail malformed()
+    if !src.at_end() || (std.json.Cursor.new(text).kind() ?? fail malformed()) != .Object { fail malformed() }
+    std.json.Cursor.new(text)
+}
+
+priv struct Call {
+    priv method: http.Method = .Get
+    priv path: str
+    priv body: str = ""
+}
+
+// Called for every operation, not just Attach: callers can construct Connection.
+priv fn prepare(c: Connection, call: Call, events: bool) -> http.ClientRequest fails { Fault } {
+    let target = endpoint(c.base)?
+    let redeem = !target.redemption.is_empty()
+    if redeem && (call.path != target.redemption || events || call.method != .Get) {
+        fail Fault { text: "Redeem the pairing link before sending requests." }
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: 2000, headers_ms: 10000,
+        total_ms: if events { 0 } else { 20000 },
+        idle_ms: if events { 250 } else { 10000 }
+    }
+    let accept = if events { "text/event-stream" } else { "application/json" }
+    let req = http.ClientRequest.new(call.method, "${target.base}${call.path}")
+        .with_timeout(timeout)
+        .with_header("Accept", accept) ?? fail malformed()
+    if !redeem {
+        if c.password.is_empty() { fail Fault { text: "Enter a server password or pairing link." } }
+        let auth = std.enc.base64_str("opencode:${c.password}", .Standard)
+        req = req.with_header("Authorization", "Basic $auth") ?? fail malformed()
+    }
+    if !call.body.is_empty() { req = req.with_json_body(call.body) }
+    req
+}
+
+priv struct Response {
+    priv status: u64
+    priv body: str
+}
+
+// A single hop, capped separately from the long-lived event feed. No retries
+// here: even a timeout may occur after the server accepted a mutation.
+priv fn exchange(c: Connection, call: Call) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let req = prepare(c, call, false)?
+    provide { Loopback, http.TlsNone } {
+        let response = http.HttpStream.open(req, http.StreamConfig {
+            allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16 * 1024 * 1024)
+        }) ?? fail Fault { text: "Could not reach OpenCode or request timed out.", transient: true }
+        defer http.HttpStream.close(move response)
+        let status = response.status().to_u64()
+        if status != 200 && status != 204 { fail http_error(status) }
+        let body = response.read_all_text() ?? fail Fault { status, text: "Incomplete or oversized OpenCode response." }
+        Response { status, body }
+    }
+}
+
+priv fn info(c: Connection) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let reply = exchange(c, Call { path: "/api/info" })?
+    if reply.status != 200 { fail malformed() }
+    let version = document(reply.body)?.str_or("version", "") ?? fail malformed()
+    if !version.starts_with("2.") { fail Fault { text: "Incompatible server. OpenCode 2 is required." } }
+    version
+}
+
+priv fn attach(source: Connection) -> Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let target = endpoint(source.base)?
+    let c = Connection { base: target.base.clone(), generation: source.generation, password: source.password.clone() }
+    if !target.redemption.is_empty() {
+        let reply = exchange(source, Call { path: target.redemption.clone() })?
+        c.password = document(reply.body)?.str_or("token", "") ?? fail malformed()
+    }
+    if c.password.is_empty() { fail Fault { text: "Enter a server password or pairing link." } }
+    let attempt: i64 = 0
+    loop {
+        let version = info(c) catch {
+            err => {
+                if attempt >= 3 || !err.transient { fail err }
+                attempt += 1
+                std.sys.Clock.sleep(std.time.millis(150 * attempt))
+                continue
+            }
+        }
+        return Event { generation: source.generation, kind: .Reply, status: 200, text: version, connection: .Some(c) }
+    }
+}

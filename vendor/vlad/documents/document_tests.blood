@@ -1,0 +1,141 @@
+namespace documents
+
+priv const ANA: ClientId = ClientId { number: 1 }
+priv const BIA: ClientId = ClientId { number: 2 }
+
+priv fn opened(content: str) -> Document {
+    Document.open(FileText { byte_order_mark: .Absent, content: content.clone() })
+}
+
+priv fn change_now(mut document: Document, client: ClientId, start: u64, end: u64, text: str) -> Edit fails { MalformedEdit, Stale, InvalidPosition } {
+    document.apply(client, Edit.new(document.revision(), [replacing(start, end, text)])?)?
+}
+
+priv fn put_caret(mut document: Document, client: ClientId, offset: u64) fails { Stale, InvalidPosition } {
+    document.select(client, document.revision(), offset, offset)?
+}
+
+priv fn selected(document: Document, client: ClientId) -> Option<(u64, u64)> {
+    let .Some(selection) = document.selection(client) else { return .None }
+    .Some((selection.anchor.byte(), selection.head.byte()))
+}
+
+@derive(Copy) priv enum Outcome { Accepted, RefusedAsStale { oldest: u64, newest: u64 }, RefusedPosition }
+
+priv fn insertion_outcome(mut document: Document, base: u64, offset: u64) -> Outcome fails { MalformedEdit } {
+    let edit = Edit.new(Revision { number: base }, [replacing(offset, offset, "x")])?
+    try {
+        document.apply(BIA, edit)?
+        .Accepted
+    } catch {
+        Stale { oldest, newest, .. } => .RefusedAsStale { oldest: oldest.number, newest: newest.number },
+        InvalidPosition.BeyondEnd { .. } | InvalidPosition.InsideCharacter { .. } | InvalidPosition.Reversed { .. } => .RefusedPosition,
+    }
+}
+
+test "an edit based on an older revision lands where its author meant" {
+    let document = opened("um três")
+    let older = document.revision()
+    change_now(mut document, ANA, 3, 3, "dois ")?
+    let applied = document.apply(BIA, Edit.new(older, [replacing(3, 8, "3")])?)?
+    assert document.text().to_str() == "um dois 3"
+    assert applied.base() == Revision { number: 1 }
+    assert applied.replacements() == [replacing(8, 13, "3")]
+}
+
+test "an edit is refused as stale when its revision is no longer remembered" {
+    let document = opened("")
+    for _ in 0..1001 { change_now(mut document, ANA, 0, 0, "a")? }
+    assert insertion_outcome(mut document, 1, 0)? is .Accepted
+    let refused = insertion_outcome(mut document, 1, 0)?
+    assert refused is .RefusedAsStale { oldest: 2, newest: 1002 }
+    assert document.text().len() == 1002
+}
+
+test "an edit based on a revision that does not exist yet is refused" {
+    let document = opened("abc")
+    assert insertion_outcome(mut document, 1, 0)? is .RefusedAsStale { oldest: 0, newest: 0 }
+}
+
+test "an edit beyond the end of the document is refused and changes nothing" {
+    let document = opened("abc")
+    assert insertion_outcome(mut document, 0, 4)? is .RefusedPosition
+    assert document.revision() == Revision { number: 0 }
+}
+
+test "an edit with no effect left does not make a new revision" {
+    let document = opened("abc")
+    let older = document.revision()
+    change_now(mut document, ANA, 0, 3, "")?
+    assert document.apply(BIA, Edit.new(older, [replacing(1, 2, "")])?)?.is_empty()
+    assert document.revision() == Revision { number: 1 }
+}
+
+test "the author's caret follows what they type and nobody else's caret is pushed" {
+    let document = opened("ab")
+    put_caret(mut document, ANA, 1)?
+    put_caret(mut document, BIA, 1)?
+    change_now(mut document, ANA, 1, 1, "xyz")?
+    assert selected(document, ANA) == .Some((4, 4))
+    assert selected(document, BIA) == .Some((1, 1))
+}
+
+test "a selection keeps covering the same text across everyone's edits" {
+    let document = opened("um dois três")
+    document.select(BIA, document.revision(), 7, 3)?
+    change_now(mut document, ANA, 0, 0, "zero ")?
+    change_now(mut document, ANA, 8, 8, "[")?
+    change_now(mut document, ANA, 13, 13, "]")?
+    assert selected(document, BIA) == .Some((13, 9))
+}
+
+test "typing over a selection leaves the caret after the typed text" {
+    let document = opened("um dois")
+    document.select(ANA, document.revision(), 3, 7)?
+    change_now(mut document, ANA, 3, 7, "2")?
+    assert selected(document, ANA) == .Some((4, 4))
+}
+
+test "a selection inside removed text collapses where the text was" {
+    let document = opened("um dois três")
+    document.select(BIA, document.revision(), 4, 6)?
+    change_now(mut document, ANA, 2, 8, "")?
+    assert selected(document, BIA) == .Some((2, 2))
+}
+
+test "a selection made on an older revision is moved to the present" {
+    let document = opened("abc")
+    let older = document.revision()
+    change_now(mut document, ANA, 0, 0, "xx")?
+    document.select(BIA, older, 1, 3)?
+    assert selected(document, BIA) == .Some((3, 5))
+}
+
+test "a selection inside a character is refused" {
+    let document = opened("ã")
+    let accepted: Option<()> = try document.select(ANA, document.revision(), 0, 1)
+    assert accepted.is_none()
+    assert document.selection(ANA) == .None
+}
+
+test "a client that leaves takes its selection along" {
+    let document = opened("abc")
+    put_caret(mut document, ANA, 1)?
+    document.leave(ANA)
+    assert document.selection(ANA) == .None
+}
+
+test "every selection of a client moves with an edit made elsewhere" {
+    let document = Document.open(FileText { byte_order_mark: .Absent, content: "one two" })
+    let reader = ClientId { number: 1 }
+    document.select_each(reader, document.revision(), [SelectionEnds { anchor: 0, head: 3 }, SelectionEnds { anchor: 7, head: 4 }])?
+    let _ = document.apply(ClientId { number: 2 }, Edit.new(document.revision(), [Replacement { start: 0, end: 0, text: "> " }])?)?
+    assert [(selection.anchor.byte(), selection.head.byte()) for selection in document.selections(reader)] == [(2, 5), (9, 6)]
+}
+
+test "one selection outside the text refuses them all" {
+    let document = Document.open(FileText { byte_order_mark: .Absent, content: "one" })
+    let reader = ClientId { number: 1 }
+    let selected: Option<()> = try document.select_each(reader, document.revision(), [SelectionEnds { anchor: 0, head: 1 }, SelectionEnds { anchor: 0, head: 9 }])
+    assert selected.is_none() && document.selections(reader).is_empty()
+}

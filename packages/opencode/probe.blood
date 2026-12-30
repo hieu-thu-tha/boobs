@@ -1,0 +1,181 @@
+namespace opencode.probe
+
+@derive(std.Json)
+priv struct Fixture {
+    pub link: str
+    pub directory: str
+    pub pending: str
+}
+
+priv fn next(events: std.sync.Channel<opencode.Event>) -> opencode.Event {
+    match events.recv_timeout(12_000_000_000) {
+        .Ok(e) => e.clone()
+        .Err(_) => opencode.Event { kind: .Error, generation: 0 }
+    }
+}
+
+priv fn submit(ch: std.sync.Channel<opencode.Request>, move r: opencode.Request) -> bool {
+    ch.send(move r).is_ok()
+}
+
+priv fn check_pending(c: opencode.Connection, id: str, ordinary: std.sync.Channel<opencode.Request>,
+    events: std.sync.Channel<opencode.Event>) -> u8 {
+    let target = opencode.SessionId { value: id.clone() }
+    let r = opencode.Request { action: .Permissions, connection: c.clone(), session: target }
+    if !submit(ordinary, r.clone()) { return 30 }
+    let permission = next(events)
+    if permission.kind != .Permission || permission.request_id.is_empty() ||
+        !permission.text.contains("scratch.txt") || next(events).kind != .Reply { return 31 }
+    r.action = .Reject
+    r.request_id = permission.request_id.clone()
+    if !submit(ordinary, r.clone()) || next(events).kind != .Reply { return 32 }
+    if !submit(ordinary, r.clone()) { return 33 }
+    let stale = next(events)
+    if stale.kind != .Error || stale.status != 404 { return 34 }
+    r.action = .Forms
+    r.request_id = ""
+    if !submit(ordinary, r.clone()) { return 35 }
+    let form = next(events)
+    if form.kind != .Form || form.request_id.is_empty() ||
+        !form.text.contains("label") || next(events).kind != .Reply { return 36 }
+    r.action = .Answer
+    r.request_id = form.request_id.clone()
+    r.text = "fixture"
+    if !submit(ordinary, move r) || next(events).kind != .Reply { return 37 }
+    0
+}
+
+priv fn exercise(config: Fixture, ordinary: std.sync.Channel<opencode.Request>,
+    urgent: std.sync.Channel<opencode.Request>, feeds: std.sync.Channel<opencode.Connection>,
+    events: std.sync.Channel<opencode.Event>) -> u8 needs { std.sys.Stdio } {
+    let start = opencode.Connection { base: config.link.clone(), generation: 1 }
+    if !submit(ordinary, opencode.Request { action: .Attach, connection: start }) { return 3 }
+    let attach = next(events)
+    let .Some(session) = attach.connection else { return 4 }
+    let c = session.clone()
+    if attach.kind != .Reply || attach.status != 200 || attach.text != "2.7.0" ||
+        c.password.is_empty() || c.base.contains("/auth/") { return 5 }
+    let invalid = opencode.Connection { base: c.base.clone(), password: "invalid" }
+    if !submit(ordinary, opencode.Request { action: .Attach, connection: invalid }) { return 40 }
+    let unauthorized = next(events)
+    if unauthorized.kind != .Error || unauthorized.status != 401 || unauthorized.connection.is_some() { return 41 }
+    let pending = check_pending(c, config.pending, ordinary, events)
+    if pending != 0 { return pending }
+    std.sys.Stdio.write_out("PASS  Invalid password refused, permission rejected, stale reply refused, form answered.\n") ?? return 42
+    if feeds.send(c.clone()).is_err() || next(events).kind != .Connected { return 6 }
+    std.sys.Stdio.write_out("PASS  Blood pairing, authenticated info and SSE subscription.\n") ?? return 7
+    let ids: Vec<opencode.SessionId> = []
+    for title in ["Alpha", "Beta"] {
+        if !submit(ordinary, opencode.Request { action: .Create, connection: c.clone(),
+            directory: config.directory.clone(), text: title.clone() }) { return 8 }
+        let created = next(events)
+        if created.kind != .Session || created.text != title || created.session.value.is_empty() { return 9 }
+        ids.push(created.session.clone())
+        if next(events).kind != .Reply { return 10 }
+    }
+    if ids[0] == ids[1] { return 11 }
+    for id in ids {
+        if !submit(ordinary, opencode.Request { action: .Prompt, session: id.clone(), connection: c.clone(),
+            text: "Reply with Hello, no tools." }) { return 12 }
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    let queued: u64 = 0
+    let stopping = false
+    let acknowledged = false
+    let interrupted = false
+    let finished = false
+    while !interrupted || !finished || !acknowledged || queued != 2 {
+        let e = next(events)
+        if e.kind is .Error | .Disconnected | .Failed { return 13 }
+        if e.generation != c.generation { return 14 }
+        if e.kind is .Reply {
+            if e.action is .Prompt { queued += 1 }
+            if e.action is .Interrupt {
+                if e.status != 200 || e.session != ids[0] { return 15 }
+                acknowledged = true
+            }
+        }
+        if e.kind is .Delta && !e.text.is_empty() {
+            if e.message_id.is_empty() || e.event_id.is_empty() { return 16 }
+            if e.session == ids[0] { a += 1 }
+            if e.session == ids[1] { b += 1 }
+        }
+        if e.kind is .Interrupted {
+            if !stopping || e.session != ids[0] { return 17 }
+            interrupted = true
+        }
+        if e.kind is .Succeeded {
+            if !stopping || e.session != ids[1] { return 18 }
+            finished = true
+        }
+        if !stopping && a >= 2 && b >= 2 {
+            if !submit(urgent, opencode.Request { action: .Interrupt, connection: c.clone(), session: ids[0].clone() }) {
+                return 19
+            }
+            stopping = true
+        }
+    }
+    std.sys.Stdio.write_out("PASS  Blood concurrent SSE: Alpha interrupted ($a deltas), Beta succeeded ($b deltas).\n") ?? return 20
+    c.generation += 1
+    if feeds.send(c.clone()).is_err() { return 21 }
+    loop {
+        let e = next(events)
+        if e.kind is .Error | .Disconnected { return 22 }
+        if e.kind is .Connected && e.generation == c.generation { break }
+    }
+    for id in ids {
+        if !submit(ordinary, opencode.Request { action: .Messages, session: id.clone(), connection: c.clone() }) {
+            return 23
+        }
+        let user = false
+        let assistant = false
+        loop {
+            let e = next(events)
+            if e.kind is .Error | .Disconnected { return 24 }
+            if e.kind is .Reply && e.action is .Messages { break }
+            if e.kind is .Message {
+                if e.generation != c.generation || e.session != id || e.message_id.is_empty() { return 25 }
+                if e.role == "user" { user = true }
+                if e.role == "assistant" && user && e.text.contains("Hello") { assistant = true }
+            }
+        }
+        if !assistant { return 26 }
+    }
+    std.sys.Stdio.write_out("PASS  Reconnected and read back both ordered histories, including partial output.\n") ?? return 27
+    if !submit(urgent, opencode.Request { action: .Interrupt, connection: c.clone(), session: ids[0].clone() }) {
+        return 28
+    }
+    let repeated = next(events)
+    if repeated.kind != .Reply || repeated.action != .Interrupt || repeated.status != 0 { return 29 }
+    0
+}
+
+/// CLI logic runs with authority supplied by the test host, never by the SDK.
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let raw = std.sys.Stdio.read_all_bytes(32768) ?? return 2
+    let config = std.json.decode<Fixture>(raw.to_str() ?? return 2) ?? return 2
+    if config.link.is_empty() || config.directory.is_empty() { return 2 }
+    let ordinary = std.sync.Channel.new<opencode.Request>(8)
+    let urgent = std.sync.Channel.new<opencode.Request>(4)
+    let feeds = std.sync.Channel.new<opencode.Connection>(2)
+    let events = std.sync.Channel.new<opencode.Event>(128)
+    defer std.sync.Channel.release(move ordinary)
+    defer std.sync.Channel.release(move urgent)
+    defer std.sync.Channel.release(move feeds)
+    defer std.sync.Channel.release(move events)
+    scope {
+        let requests = fork { opencode.requests(ordinary, events) }
+        let interrupts = fork { opencode.requests(urgent, events) }
+        let stream = fork { opencode.stream(feeds, events) }
+        let result = exercise(config, ordinary, urgent, feeds, events)
+        ordinary.close()
+        urgent.close()
+        feeds.close()
+        events.close()
+        std.tasks.Task.cancel(move stream)
+        std.tasks.Task.cancel(move interrupts)
+        std.tasks.Task.cancel(move requests)
+        result
+    }
+}

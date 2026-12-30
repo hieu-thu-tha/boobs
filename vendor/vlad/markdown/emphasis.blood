@@ -1,0 +1,148 @@
+namespace markdown
+
+priv struct Frame { priv run: DelimiterRun, priv inlines: Vec<Inline> }
+
+priv struct EmphasisStack { priv frames: Vec<Frame>, priv floors: [u64; 24] }
+
+priv fn resolve_emphasis(around: Surroundings, move tokens: Vec<Token>) -> Vec<Inline> {
+    let nothing = DelimiterRun {
+        character: 0,
+        range: Range { start: 0, end: 0 },
+        length: 0,
+        opens: false,
+        closes: false,
+    }
+    let stack = EmphasisStack { frames: [Frame { run: nothing, inlines: [] }], floors: [1; 24] }
+    for token in move tokens {
+        match move token {
+            .Finished(inline) => append_to_top(mut stack, move inline),
+            .Bracket(opening) => append_text(mut stack, around, opening.range),
+            .Delimiter(run) => place_run(mut stack, around, run),
+        }
+    }
+    collapse_to(mut stack, around, 1)
+    std.mem.take(mut stack.frames[0].inlines)
+}
+
+priv fn append_to_top(mut stack: EmphasisStack, move inline: Inline) {
+    let top = stack.frames.len() - 1
+    append_inline(mut stack.frames[top].inlines, move inline)
+}
+
+priv fn append_inline(mut inlines: Vec<Inline>, move inline: Inline) {
+    let count = inlines.len()
+    if count > 0 && inline.content is .Text && inlines[count - 1].content is .Text {
+        if inlines[count - 1].range.end == inline.range.start {
+            inlines[count - 1].range.end = inline.range.end
+            return
+        }
+    }
+    inlines.push(move inline)
+}
+
+priv fn append_text(mut stack: EmphasisStack, around: Surroundings, range: Range) {
+    if range.is_empty() { return }
+    append_to_top(mut stack, Inline { range: source_range(around.content, range), marks: [], content: .Text })
+}
+
+priv fn collapse_to(mut stack: EmphasisStack, around: Surroundings, depth: u64) {
+    if stack.frames.len() <= depth { return }
+    let raised: Vec<Frame> = []
+    while stack.frames.len() > depth && stack.frames.try_pop() is .Some(frame) {
+        raised.push(move frame)
+    }
+    raised.reverse()
+    for frame in move raised {
+        let Frame { run, inlines } = move frame
+        append_text(mut stack, around, run.range)
+        for inline in move inlines {
+            append_to_top(mut stack, move inline)
+        }
+    }
+    lower_floors(mut stack)
+}
+
+priv fn lower_floors(mut stack: EmphasisStack) {
+    let depth = stack.frames.len()
+    for index in 0..24 {
+        stack.floors[index] = std.num.min(stack.floors[index], depth)
+    }
+}
+
+priv fn place_run(mut stack: EmphasisStack, around: Surroundings, run: DelimiterRun) {
+    let remaining = run
+    while remaining.closes && !remaining.range.is_empty() {
+        let .Some(index) = matching_opener(mut stack, remaining) else { break }
+        collapse_to(mut stack, around, index + 1)
+        remaining.range.start += wrap_top(mut stack, around, remaining)
+    }
+    if remaining.range.is_empty() { return }
+    if remaining.opens && stack.frames.len() < MOST_OPEN_INLINES {
+        stack.frames.push(Frame { run: remaining, inlines: [] })
+    } else {
+        append_text(mut stack, around, remaining.range)
+    }
+}
+
+priv fn matching_opener(mut stack: EmphasisStack, closer: DelimiterRun) -> Option<u64> {
+    let floor = floor_index(closer)
+    let index = stack.frames.len()
+    while index > stack.floors[floor] {
+        index -= 1
+        if closes_run(stack.frames[index].run, closer) { return .Some(index) }
+    }
+    stack.floors[floor] = stack.frames.len()
+    .None
+}
+
+priv fn floor_index(closer: DelimiterRun) -> u64 {
+    let kind: u64 = match closer.character {
+        '*' => 0,
+        '_' => 1,
+        '~' => 2,
+        _ => 3,
+    }
+    let opens: u64 = if closer.opens { 1 } else { 0 }
+    kind * 6 + opens * 3 + closer.length % 3
+}
+
+priv fn closes_run(opener: DelimiterRun, closer: DelimiterRun) -> bool {
+    if opener.character != closer.character { return false }
+    if is_paired_whole(opener.character) { return opener.length == closer.length }
+    let is_ambiguous = opener.closes || closer.opens
+    !(is_ambiguous && (opener.length + closer.length) % 3 == 0 && opener.length % 3 != 0)
+}
+
+priv fn wrap_top(mut stack: EmphasisStack, around: Surroundings, closer: DelimiterRun) -> u64 {
+    let top = stack.frames.len() - 1
+    let opener = stack.frames[top].run
+    let used = characters_used(opener, closer)
+    let opening = Range { start: opener.range.end - used, end: opener.range.end }
+    let closing = Range { start: closer.range.start, end: closer.range.start + used }
+    let inlines = std.mem.take(mut stack.frames[top].inlines)
+    let inline = Inline {
+        range: source_range(around.content, Range { start: opening.start, end: closing.end }),
+        marks: [source_range(around.content, opening), source_range(around.content, closing)],
+        content: emphasis_content(opener.character, used, move inlines),
+    }
+    stack.frames[top].run.range.end = opening.start
+    if stack.frames[top].run.range.is_empty() {
+        stack.frames.truncate(top)
+        lower_floors(mut stack)
+    }
+    append_to_top(mut stack, move inline)
+    used
+}
+
+priv fn characters_used(opener: DelimiterRun, closer: DelimiterRun) -> u64 {
+    if is_paired_whole(opener.character) { return opener.length }
+    if opener.range.length() >= 2 && closer.range.length() >= 2 { 2 } else { 1 }
+}
+
+priv fn is_paired_whole(character: u8) -> bool { character == '~' || character == '=' }
+
+priv fn emphasis_content(character: u8, used: u64, move inlines: Vec<Inline>) -> InlineContent {
+    if character == '~' { return .Strike { inlines: move inlines } }
+    if character == '=' { return .Highlight { inlines: move inlines } }
+    if used == 2 { .Strong { inlines: move inlines } } else { .Emphasis { inlines: move inlines } }
+}

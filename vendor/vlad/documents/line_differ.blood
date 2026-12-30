@@ -1,0 +1,150 @@
+namespace documents
+
+priv const MOST_DIFFERENCES: u64 = 1000
+
+@derive(Copy) priv struct Passage { priv start: u64, priv end: u64 }
+
+@derive(Copy) priv struct LineChange {
+    priv old_start: u64
+    priv old_end: u64
+    priv new_start: u64
+    priv new_end: u64
+}
+
+pub fn differences(old: str, new: str) -> Vec<Replacement> {
+    if old == new { return [] }
+    let prefix = common_line_prefix(old, new)
+    let suffix = common_line_suffix(old, new, prefix)
+    let old_lines = lines_in(old, prefix, old.len() - suffix)
+    let new_lines = lines_in(new, prefix, new.len() - suffix)
+    let replacements: Vec<Replacement> = []
+    for change in line_changes(old, old_lines, new, new_lines) {
+        let old_passage = passage_of(old_lines, change.old_start, change.old_end, old.len() - suffix)
+        let new_passage = passage_of(new_lines, change.new_start, change.new_end, new.len() - suffix)
+        replacements.push(narrowed(old, old_passage, new, new_passage))
+    }
+    replacements
+}
+
+priv fn common_line_prefix(old: [u8], new: [u8]) -> u64 {
+    let common = std.bytes.common_prefix_len(old, new)
+    match std.bytes.rfind_byte(old[0..common], '\n') {
+        .Some(line_break) => line_break + 1,
+        .None => 0,
+    }
+}
+
+priv fn common_line_suffix(old: [u8], new: [u8], prefix: u64) -> u64 {
+    let common = common_suffix(old[prefix..old.len()], new[prefix..new.len()])
+    let line_break = std.bytes.find_byte(old, old.len() - common, old.len(), '\n')
+    if line_break == old.len() { 0 } else { old.len() - line_break - 1 }
+}
+
+priv fn common_suffix(old: [u8], new: [u8]) -> u64 {
+    let shortest = std.num.min(old.len(), new.len())
+    let common: u64 = 0
+    while common < shortest && old[old.len() - common - 1] == new[new.len() - common - 1] { common += 1 }
+    common
+}
+
+priv fn lines_in(content: [u8], start: u64, end: u64) -> Vec<Passage> {
+    let lines: Vec<Passage> = []
+    let at = start
+    while at < end {
+        let line_end = std.num.min(std.bytes.find_byte(content, at, end, '\n') + 1, end)
+        lines.push(Passage { start: at, end: line_end })
+        at = line_end
+    }
+    lines
+}
+
+priv fn passage_of(lines: [Passage], first: u64, last: u64, end: u64) -> Passage {
+    let start = if first < lines.len() { lines[first].start } else { end }
+    Passage { start, end: if last > first { lines[last - 1].end } else { start } }
+}
+
+priv fn narrowed(old: str, before: Passage, new: str, after: Passage) -> Replacement {
+    let old_bytes: [u8] = old
+    let new_bytes: [u8] = new
+    let shared = std.bytes.common_prefix_len(old_bytes[before.start..before.end], new_bytes[after.start..after.end])
+    let start = old.floor_char_boundary(before.start + shared)
+    let new_start = after.start + (start - before.start)
+    let end = before.end - common_suffix(old_bytes[start..before.end], new_bytes[new_start..after.end])
+    while !old.is_char_boundary(end) { end += 1 }
+    let new_end = after.end - (before.end - end)
+    Replacement { start, end, text: new[new_start..new_end].clone() }
+}
+
+priv fn line_changes(old: [u8], old_lines: [Passage], new: [u8], new_lines: [Passage]) -> Vec<LineChange> {
+    let whole = LineChange { old_start: 0, old_end: old_lines.len(), new_start: 0, new_end: new_lines.len() }
+    if old_lines.is_empty() || new_lines.is_empty() { return [whole] }
+    let center = MOST_DIFFERENCES + 1
+    let furthest = Vec.filled<u64>(center * 2 + 1, 0)
+    let history: Vec<Vec<u64>> = []
+    for distance in 0..=MOST_DIFFERENCES {
+        history.push(furthest.slice(center - distance, center + distance + 2))
+        for step in 0..=distance {
+            let diagonal = center + step * 2 - distance
+            let old_at = if goes_down(furthest, diagonal, step, distance) {
+                furthest[diagonal + 1]
+            } else {
+                furthest[diagonal - 1] + 1
+            }
+            while continues_equal(old, old_lines, new, new_lines, old_at, old_at + center - diagonal) { old_at += 1 }
+            furthest[diagonal] = old_at
+            if old_at >= old_lines.len() && old_at + center - diagonal >= new_lines.len() {
+                return traced_changes(history, center, old_lines.len(), new_lines.len())
+            }
+        }
+    }
+    [whole]
+}
+
+priv fn goes_down(furthest: [u64], diagonal: u64, step: u64, distance: u64) -> bool {
+    step == 0 || (step < distance && furthest[diagonal - 1] < furthest[diagonal + 1])
+}
+
+priv fn continues_equal(
+    old: [u8], old_lines: [Passage], new: [u8], new_lines: [Passage], old_at: u64, new_at: u64,
+) -> bool {
+    if old_at >= old_lines.len() || new_at >= new_lines.len() { return false }
+    let ours = old_lines[old_at]
+    let theirs = new_lines[new_at]
+    std.bytes.eq(old[ours.start..ours.end], new[theirs.start..theirs.end])
+}
+
+priv fn traced_changes(history: [Vec<u64>], center: u64, old_count: u64, new_count: u64) -> Vec<LineChange> {
+    let changes: Vec<LineChange> = []
+    let old_at = old_count
+    let new_at = new_count
+    for back in 1..history.len() {
+        let distance = history.len() - back
+        let furthest = history[distance].view_of()
+        let inside = old_at + distance - new_at
+        let step = inside / 2
+        let down = goes_down(furthest, inside, step, distance)
+        let from_old = if down { furthest[inside + 1] } else { furthest[inside - 1] }
+        let from_new = if down { from_old + distance - inside - 1 } else { from_old + distance + 1 - inside }
+        prepend_change(mut changes, from_old, from_new, if down { .Added } else { .Removed })
+        old_at = from_old
+        new_at = from_new
+    }
+    changes.reverse()
+    changes
+}
+
+@derive(Copy) priv enum LineStep { Added, Removed }
+
+priv fn prepend_change(mut changes: Vec<LineChange>, old_at: u64, new_at: u64, step: LineStep) {
+    let change = match step {
+        .Added => LineChange { old_start: old_at, old_end: old_at, new_start: new_at, new_end: new_at + 1 },
+        .Removed => LineChange { old_start: old_at, old_end: old_at + 1, new_start: new_at, new_end: new_at },
+    }
+    let count = changes.len()
+    if count > 0 && changes[count - 1].old_start == change.old_end && changes[count - 1].new_start == change.new_end {
+        changes[count - 1].old_start = change.old_start
+        changes[count - 1].new_start = change.new_start
+        return
+    }
+    changes.push(change)
+}

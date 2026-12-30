@@ -1,0 +1,135 @@
+namespace markdown
+
+priv struct LinePrefix {
+    priv quote: str
+    priv indentation: str
+    priv marker: Option<PrefixMarker>
+    priv rest: str
+}
+
+@derive(Eq) priv struct PrefixMarker {
+    priv bullet: str
+    priv gap: str
+    priv task: Option<TaskState>
+}
+
+priv fn line_prefix(line: str) -> LinePrefix {
+    let quote_end = quote_length(line)
+    let quote = line[..quote_end].clone()
+    let body = after_spacing(line, quote_end, line.len())
+    let bullet_end = body + bullet_length(line, body)
+    let gap_end = after_spacing(line, bullet_end, line.len())
+    if bullet_end == body || gap_end == bullet_end {
+        return LinePrefix { quote, indentation: "", marker: .None, rest: line[quote_end..].clone() }
+    }
+    let task = task_state_at(line, gap_end)
+    let rest_start = if task.is_some() { std.num.min(gap_end + 4, line.len()) } else { gap_end }
+    let marker = PrefixMarker { bullet: line[body..bullet_end].clone(), gap: line[bullet_end..gap_end].clone(), task }
+    LinePrefix {
+        quote,
+        indentation: line[quote_end..body].clone(),
+        marker: .Some(marker),
+        rest: line[rest_start..].clone(),
+    }
+}
+
+priv fn quote_length(line: [u8]) -> u64 {
+    let length: u64 = 0
+    loop {
+        let mark = run_end(line, length, line.len(), ' ')
+        if mark - length > 3 || mark >= line.len() || line[mark] != '>' { break length }
+        length = mark + 1
+        if length < line.len() && is_spacing(line[length]) { length += 1 }
+    }
+}
+
+priv fn bullet_length(line: [u8], from: u64) -> u64 {
+    if from >= line.len() { return 0 }
+    if line[from] == '-' || line[from] == '*' || line[from] == '+' { return 1 }
+    let end = from
+    while end < line.len() && std.text.is_ascii_digit(line[end]) {
+        end += 1
+    }
+    let digits = end - from
+    if digits == 0 || digits > LONGEST_NUMBER || end >= line.len() { return 0 }
+    if line[end] == '.' || line[end] == ')' { digits + 1 } else { 0 }
+}
+
+priv fn task_state_at(line: [u8], from: u64) -> Option<TaskState> {
+    if from + 3 > line.len() || line[from] != '[' || line[from + 2] != ']' { return .None }
+    if from + 3 < line.len() && line[from + 3] != ' ' { return .None }
+    match line[from + 1] {
+        ' ' => .Some(.Open),
+        'x' | 'X' => .Some(.Done),
+        _ => .None,
+    }
+}
+
+priv fn quote_depth(prefix: LinePrefix) -> u64 {
+    std.text.count(prefix.quote, ">")
+}
+
+priv fn outer_quote(quote: str) -> str {
+    let last = quote.rfind(">") ?? return ""
+    std.text.trim_end(quote[..last]).clone()
+}
+
+priv fn number_of(marker: PrefixMarker) -> Option<u64> {
+    let digits = marker.bullet.len() - 1
+    if digits == 0 { return .None }
+    .Some(std.text.parse_u64(marker.bullet[..digits]) ?? return .None)
+}
+
+priv fn numbered_bullet(marker: PrefixMarker, number: u64) -> str {
+    let delimiter = marker.bullet[marker.bullet.len() - 1..].clone()
+    "${number}${delimiter}"
+}
+
+priv fn next_marker(marker: PrefixMarker) -> str {
+    let bullet = if number_of(marker) is .Some(number) {
+        numbered_bullet(marker, number + 1)
+    } else {
+        marker.bullet.clone()
+    }
+    let task = if marker.task.is_some() { "[ ] " } else { "" }
+    "${bullet}${marker.gap}${task}"
+}
+
+priv fn content_width(marker: PrefixMarker) -> u64 {
+    marker.bullet.len() + marker.gap.len()
+}
+
+priv fn continuation_prefix(prefix: LinePrefix) -> str {
+    let continued = prefix.quote.clone()
+    if prefix.marker is .Some(marker) {
+        continued.push(prefix.indentation)
+        continued.push(std.text.repeat(" ", content_width(marker)))
+    } else {
+        continued.push(leading_spacing(prefix.rest))
+    }
+    continued
+}
+
+priv fn leading_spacing(text: str) -> str {
+    text[..after_spacing(text, 0, text.len())].clone()
+}
+
+priv fn is_blank_text(text: str) -> bool {
+    text.trim().is_empty()
+}
+
+priv fn indentation_columns(spacing: str) -> u64 {
+    let column: u64 = 0
+    for offset in 0..spacing.len() {
+        column += if spacing.byte(offset) == '\t' { columns_to_tab_stop(column) } else { 1 }
+    }
+    column
+}
+
+priv fn columns_before_content(prefix: LinePrefix) -> u64 {
+    if prefix.marker.is_some() {
+        indentation_columns(prefix.indentation)
+    } else {
+        indentation_columns(leading_spacing(prefix.rest))
+    }
+}

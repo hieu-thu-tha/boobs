@@ -1,0 +1,48 @@
+namespace documents
+
+@derive(Copy) priv struct Shift {
+    priv start: u64
+    priv end: u64
+    priv moved_start: u64
+    priv inserted: u64
+}
+
+@derive(Copy, Eq) priv enum Side { Before, After }
+
+priv fn shifts_of(replacements: [Replacement]) -> Vec<Shift> {
+    let shifts = Vec.with_capacity<Shift>(replacements.len())
+    let removed: u64 = 0
+    let added: u64 = 0
+    for replacement in replacements {
+        shifts.push(Shift {
+            start: replacement.start,
+            end: replacement.end,
+            moved_start: replacement.start + added - removed,
+            inserted: replacement.text.len(),
+        })
+        removed += replacement.end - replacement.start
+        added += replacement.text.len()
+    }
+    shifts
+}
+
+priv fn moved_end(shift: Shift) -> u64 { shift.moved_start + shift.inserted }
+
+priv fn last_shift_by(shifts: [Shift], offset: u64, side: Side) -> Option<Shift> {
+    let count = match side {
+        .Before => shifts.partition_point { shift => shift.start < offset },
+        .After => shifts.partition_point { shift => shift.start <= offset },
+    }
+    if count == 0 { .None } else { .Some(shifts[count - 1]) }
+}
+
+priv fn moved_insertion(shifts: [Shift], offset: u64, side: Side) -> u64 {
+    let .Some(shift) = last_shift_by(shifts, offset, side) else { return offset }
+    if offset < shift.end { moved_end(shift) } else { moved_end(shift) + (offset - shift.end) }
+}
+
+priv fn moved_edge(shifts: [Shift], offset: u64, side: Side) -> u64 {
+    let .Some(shift) = last_shift_by(shifts, offset, side) else { return offset }
+    if offset < shift.end && side == .Before { return shift.moved_start }
+    moved_insertion(shifts, offset, side)
+}

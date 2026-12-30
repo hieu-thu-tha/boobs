@@ -1,0 +1,47 @@
+namespace markdown
+
+const FOLDED: str = "<details>\n<summary>More <b>words</b></summary>\n\ninside\n\n</details>\n\nafter\n"
+
+priv fn details_of(text: str) -> Option<Details> { parse(text.clone()).details(0) }
+
+test "details reach from their opening tag to their closing tag" {
+    let details = details_of(FOLDED)
+    assert details is .Some(found) && found.last == 2 && found.standing == .Closed
+}
+
+test "the summary of details is read without its tags" {
+    let words: Vec<str> = []
+    if details_of(FOLDED) is .Some(details) { for range in details.words { words.push(range.text(FOLDED).to_owned()) } }
+    assert words == ["More ", "words"]
+}
+
+test "details marked open start open" {
+    assert details_of("<details open>\n<summary>a</summary>\n\n</details>") is .Some(details) && details.standing == .Open
+}
+
+test "details inside details end with their own closing tag" {
+    let text = "<details>\n\n<details>\n\na\n\n</details>\n\nb\n\n</details>\n"
+    let document = parse(text)
+    assert document.details(0) is .Some(outer) && outer.last == 5
+    assert document.details(1) is .Some(inner) && inner.last == 3
+}
+
+test "details written without blank lines keep their body" {
+    let text = "<details>\n<summary>a</summary>\nbody\n</details>"
+    assert details_of(text) is .Some(details) && details.last == 0 && details.body is .Some(body) && body.text(text) == "body"
+}
+
+test "details that never close are not details" {
+    assert details_of("<details>\n<summary>a</summary>\n\ntext") is .None
+    assert details_of("<div>\n</div>") is .None
+}
+
+test "a paragraph that only asks for the contents is recognised in any case" {
+    assert parse("[TOC]").is_contents(0)
+    assert parse("[[toc]]").is_contents(0)
+    assert !parse("see [TOC]").is_contents(0)
+}
+
+test "HTML that is followed by wide letters is not details" {
+    assert parse("<p>日本</p>").details(0) is .None
+}

@@ -1,0 +1,187 @@
+namespace markdown
+
+priv const DEEPEST_NESTING: u64 = 64
+
+@derive(Copy, Eq) priv struct ListMarker {
+    priv numbering: Numbering
+    priv delimiter: u8
+}
+
+@derive(Copy) priv enum NodeKind {
+    Root
+    Quote
+    List { marker: ListMarker }
+    Item { content_columns: u64 }
+    Footnote { label: Range }
+    Paragraph
+    Heading { level: HeadingLevel }
+    Fenced { character: u8, length: u64, indentation: u64, information: Range }
+    Indented
+    Html { ending: HtmlEnding }
+    Mathematics
+    FrontMatter
+    Table
+    Rule
+    Definition { label: Range, destination: Range, has_title: bool }
+}
+
+@derive(Copy, Eq, Show) priv enum Start { Fresh, WithinParagraph }
+
+priv struct Node {
+    priv kind: NodeKind
+    priv start: u64
+    priv end: u64
+    priv line_start: u64
+    priv begins: Start
+    priv marks: Vec<Range>
+    priv lines: Vec<CodeLine>
+    priv children: Vec<u64>
+}
+
+priv struct Scan {
+    priv nodes: Vec<Node>
+    priv open: Vec<u64>
+    priv line_begins: Start
+}
+
+priv const ROOT: u64 = 0
+
+priv fn new_scan() -> Scan {
+    let root = Node {
+        kind: .Root,
+        start: 0,
+        end: 0,
+        line_start: 0,
+        begins: .Fresh,
+        marks: [],
+        lines: [],
+        children: [],
+    }
+    Scan { nodes: [root], open: [ROOT], line_begins: .Fresh }
+}
+
+priv fn innermost(scan: Scan) -> u64 {
+    scan.open[scan.open.len() - 1]
+}
+
+priv fn innermost_kind(scan: Scan) -> NodeKind {
+    scan.nodes[innermost(scan)].kind
+}
+
+priv fn is_paragraph(kind: NodeKind) -> bool {
+    kind is .Paragraph
+}
+
+priv fn holds_verbatim_lines(kind: NodeKind) -> bool {
+    kind is .Fenced { .. } | .Indented | .Html { .. } | .Mathematics | .FrontMatter
+}
+
+priv fn can_contain(parent: NodeKind, child: NodeKind) -> bool {
+    match parent {
+        .Root | .Quote | .Item { .. } | .Footnote { .. } => !(child is .Item { .. }),
+        .List { .. } => child is .Item { .. },
+        _ => false,
+    }
+}
+
+priv fn open_node(mut scan: Scan, source: [u8], kind: NodeKind, cursor: Cursor) -> u64 {
+    while !can_contain(innermost_kind(scan), kind) {
+        close_innermost(mut scan, source)
+    }
+    let index = scan.nodes.len()
+    let parent = innermost(scan)
+    scan.nodes[parent].children.push(index)
+    scan.nodes.push(Node {
+        kind,
+        start: cursor.offset,
+        end: cursor.offset,
+        line_start: cursor.line.start,
+        begins: scan.line_begins,
+        marks: [],
+        lines: [],
+        children: [],
+    })
+    scan.open.push(index)
+    index
+}
+
+priv fn close_to_depth(mut scan: Scan, source: [u8], depth: u64) {
+    while scan.open.len() > depth {
+        close_innermost(mut scan, source)
+    }
+}
+
+priv fn close_innermost(mut scan: Scan, source: [u8]) {
+    let index = innermost(scan)
+    match scan.nodes[index].kind {
+        .Paragraph => close_paragraph(mut scan, source, index),
+        .Indented => drop_trailing_blank_lines(mut scan.nodes[index]),
+        _ => {},
+    }
+    scan.open.truncate(scan.open.len() - 1)
+}
+
+priv fn drop_trailing_blank_lines(mut node: Node) {
+    while node.lines.len() > 0 && node.lines[node.lines.len() - 1].range.end > node.end {
+        node.lines.truncate(node.lines.len() - 1)
+    }
+}
+
+priv fn close_paragraph(mut scan: Scan, source: [u8], index: u64) {
+    settle_definitions(mut scan, source, index)
+    if scan.nodes[index].lines.is_empty() {
+        let parent = scan.open[scan.open.len() - 2]
+        let siblings = scan.nodes[parent].children.len()
+        scan.nodes[parent].children.truncate(siblings - 1)
+    }
+}
+
+priv fn settle_definitions(mut scan: Scan, source: [u8], index: u64) {
+    if scan.nodes[index].lines.is_empty() { return }
+    let first = scan.nodes[index].lines[0].range
+    if first.is_empty() || source[first.start] != '[' { return }
+    let content = content_of_lines(source, scan.nodes[index].lines)
+    let text = content.text.view_of()
+    let settled: u64 = 0
+    while settled < text.len() && scan_definition(text, settled) is .Some(found) {
+        insert_definition(mut scan, content, found, settled, index)
+        settled = std.num.min(found.end + 1, text.len())
+    }
+    if settled > 0 { keep_lines_after(mut scan.nodes[index], content, settled) }
+}
+
+priv fn insert_definition(mut scan: Scan, content: Content, found: DefinitionSyntax, from: u64, paragraph: u64) {
+    let range = source_range(content, Range { start: from, end: found.end })
+    let title = if found.title is .Some(title) { source_pieces(content, title) } else { [] }
+    let node = Node {
+        kind: .Definition {
+            label: source_range(content, found.label),
+            destination: source_range(content, found.destination),
+            has_title: found.title.is_some(),
+        },
+        start: range.start,
+        end: range.end,
+        line_start: scan.nodes[paragraph].line_start,
+        begins: scan.nodes[paragraph].begins,
+        marks: [range],
+        lines: [CodeLine { padding: 0, range: piece } for piece in title],
+        children: [],
+    }
+    let parent = scan.open[scan.open.len() - 2]
+    let last = scan.nodes[parent].children.len() - 1
+    scan.nodes[parent].children[last] = scan.nodes.len()
+    scan.nodes[parent].children.push(paragraph)
+    scan.nodes.push(move node)
+    scan.nodes[paragraph].begins = .WithinParagraph
+}
+
+priv fn keep_lines_after(mut paragraph: Node, content: Content, settled: u64) {
+    let kept: Vec<CodeLine> = []
+    for index in 0..content.segments.len() {
+        if content.segments[index].at >= settled && settled < content.text.len() {
+            kept.push(paragraph.lines[index])
+        }
+    }
+    if kept.len() > 0 { paragraph.start = kept[0].range.start }
+    paragraph.lines = kept
+}

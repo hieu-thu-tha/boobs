@@ -1,0 +1,64 @@
+namespace documents
+
+pub fn Document.begin_undo_step(mut document: Document, client: ClientId) {
+    document.history.streak = .Broken
+    document.history.grouping = .Opening { client }
+}
+
+pub fn Document.finish_undo_step(mut document: Document) {
+    document.history.streak = .Broken
+    document.history.grouping = .Alone
+}
+
+priv fn gathered_step(
+    mut document: Document, client: ClientId, replacements: [Replacement],
+) -> Option<UndoStep> {
+    match document.history.grouping {
+        .Alone => .None,
+        .Opening { client: owner } => {
+            if owner != client { return .None }
+            document.history.grouping = .Gathering { client }
+            let hull = hull_of(document.text, .None, replacements)
+            .Some(UndoStep { replacements: [hull], selection: document.selection(client), state: document.state })
+        }
+        .Gathering { client: owner } => {
+            if owner != client { return .None }
+            let .Some(step) = take_last_step(mut document.history) else { return .None }
+            step.replacements = [hull_of(document.text, .Some(step.replacements[0].clone()), replacements)]
+            .Some(step)
+        }
+    }
+}
+
+priv fn record_gathered(mut history: History, move step: UndoStep) {
+    history.undone.clear()
+    history.streak = .Broken
+    add_step(mut history, move step)
+}
+
+priv fn split_group(mut history: History) {
+    if history.grouping is .Gathering { client } {
+        history.grouping = .Opening { client }
+    }
+}
+
+priv fn hull_of(text: Text, move gathered: Option<Replacement>, latest: [Replacement]) -> Replacement {
+    let first = latest[0].start
+    let last = latest[latest.len() - 1].end
+    let (start, end, original) = match gathered {
+        .None => (first, last, slice_of(text, first, last)),
+        .Some(earlier) => {
+            let start = std.num.min(first, earlier.start)
+            let end = std.num.max(last, earlier.end)
+            let before = slice_of(text, start, earlier.start)
+            let after = slice_of(text, earlier.end, end)
+            (start, end, "${before}${earlier.text}${after}")
+        }
+    }
+    let new_end = end
+    for replacement in latest {
+        new_end += replacement.text.len()
+        new_end -= replacement.end - replacement.start
+    }
+    Replacement { start, end: new_end, text: original }
+}

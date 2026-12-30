@@ -1,0 +1,91 @@
+namespace boobs.transcript
+
+test "streamed sections match snapshots through CRLF, a setext heading and split fences" {
+    let b = parse("")
+    let all = ""
+    for delta in ["", "Tiếng Việt\r", "\n===", "\r\n\r\n", "1. **one", "**\n2. 二\n\n`", "``blo", "od\n", "x", "\ny\n`", "``", "\n\nend"] {
+        append(mut b, delta)
+        all.push(delta)
+        assert source(b) == all
+        assert b.sections == parse(all).sections
+    }
+    assert b.sections[2][0].language == "blood"
+    assert b.sections[2][0].text == "x\ny\n"
+}
+
+test "a late reference updates cached spans outside the newly parsed suffix" {
+    let b = parse("See [guide]\n\n${std.text.repeat("unchanged\n\n", 80)}end")
+    assert b.sections[0][0].text == "See [guide]"
+    append(mut b, "\n\n[guide]: https://example.invalid")
+    assert b.sections[0][0].text == "See guide"
+    assert b.sections[0][0].spans[1].ink.rgb == MINT
+}
+
+test "native styling retains nested Markdown content without exposing delimiters" {
+    let b = parse("# Read **this**\n\n> 3. `name` &amp; **bold**\n> 4. [x] Done\n\n![diagram](https://example.invalid)")
+    assert b.sections[0][0].text == "Read this"
+    assert b.sections[0][0].spans[0].ink.face == ui.FACE_BOLD
+    let item = b.sections[1][0]
+    assert item.margin.quoted && item.marker == "3."
+    assert item.text == "name & bold"
+    assert item.spans[0].ink.face == ui.FACE_MONO
+    assert item.spans[2].ink.face == ui.FACE_BOLD
+    assert b.sections[1][1].marker == "☑"
+    assert b.sections[2][0].text == "diagram"
+}
+
+priv struct Chat {
+    priv body: Body
+    priv width: f32
+    priv copied: Vec<str> = []
+}
+
+priv enum Action { Copy(str) }
+
+priv fn bubble(s: Chat, mut v: ui.View<Action>) {
+    v.col_ctx("bubble", ui.Box {}, s) { mut v, state =>
+        draw(state.body, mut v, state.width) { move code => .Copy(move code) }
+    }
+}
+
+priv fn receive(mut s: Chat, move msg: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    match move msg { .Copy(code) => s.copied.push(move code) }
+    move cmds
+}
+
+test "two copy buttons dispatch the code for their own block, including a streaming fence" {
+    let s = Chat { body: parse("~~~txt\r\n\tone\r\n\r\n~~~\r\n\r\n```blood\n  二"), width: 350.0 }
+    let w = ui.Scene.open<Action>(128, 350.0, 450.0)
+    defer w.close()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bubble)
+    let root = ui.key("bubble").child("markdown")
+    let first = root.index(0).index(0).child("code").child("header").child("copy")
+    let second = root.index(1).index(0).child("code").child("header").child("copy")
+    assert s.copied.is_empty()
+    w.input_with(mut s, .Activate { id: second }, bubble, receive)
+    w.input_with(mut s, .Activate { id: first }, bubble, receive)
+    assert s.copied == ["  二\n", "\tone\n\n"]
+    append(mut s.body, " + 3\n```")
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bubble)
+    w.input_with(mut s, .Activate { id: second }, bubble, receive)
+    assert s.copied[2] == "  二 + 3\n"
+}
+
+test "mixed text reflows inside the parent at a smaller content width" {
+    let s = Chat { body: parse("Hi **there** `one_two_three_four_five_six_seven` 👩‍💻\nNext line."), width: 400.0 }
+    let w = ui.Scene.open<Action>(128, 400.0, 500.0)
+    defer w.close()
+    let sh = ui.FakeShell {}
+    let root = ui.key("bubble").child("markdown")
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bubble)
+    let wide = w.rect_of(root) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    s.width = 114.0
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bubble)
+    let narrow = w.rect_of(root) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert wide.h >= 2.0 * PITCH
+    assert narrow.h > wide.h && narrow.w == s.width
+    assert w.scroll_range_of(root).is_none()
+}

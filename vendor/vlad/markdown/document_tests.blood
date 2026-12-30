@@ -1,0 +1,116 @@
+namespace markdown
+
+priv fn edited(before: str, start: u64, end: u64, text: str) -> Document {
+    let document = parse(before.clone())
+    let _ = document.replace(Replacement { range: Range { start, end }, text: text.clone() }) catch { InvalidRange { .. } => BlockChange { first: 0, removed: 0, inserted: 0, link_targets: .Kept } }
+    document
+}
+
+test "a document edited in place equals the same text parsed whole" (seed: u64) {
+    let randomness = Randomness { state: seed + 5 }
+    for _ in 0..250 {
+        let document = parse(random_rich_source(mut randomness, 24))
+        for _ in 0..8 {
+            let source = document.source().to_owned()
+            let first = source.floor_char_boundary(next_below(mut randomness, source.len() + 1))
+            let second = source.floor_char_boundary(std.num.min(first + next_below(mut randomness, 6), source.len()))
+            let start = std.num.min(first, second)
+            let end = std.num.max(first, second)
+            let text = if next_below(mut randomness, 3) == 0 { "" } else { random_rich_source(mut randomness, 3) }
+            let _ = document.replace(Replacement { range: Range { start, end }, text: text.clone() })?
+            let whole = parse(document.source().to_owned())
+            if document.blocks() != whole.blocks() {
+                let edit = "${std.text.fmt_quoted(source)} ${start}..${end} -> ${std.text.fmt_quoted(text)}"
+                assert "${edit}\n${document.blocks()}" == "${whole.blocks()}"
+            }
+        }
+    }
+}
+
+test "typing in one paragraph parses only that paragraph and the block before it" {
+    let source = std.text.repeat("one paragraph\n\n", 50)
+    let document = parse(source)
+    let change = document.replace(Replacement { range: Range { start: 303, end: 303 }, text: "x" })?
+    assert change == BlockChange { first: 19, removed: 2, inserted: 2, link_targets: .Kept }
+}
+
+test "words written after a rule and its spaces join the table above" {
+    let document = edited("| a |\n|---|\n--- ", 16, 16, "b")
+    assert document.blocks() == parse("| a |\n|---|\n--- b").blocks()
+}
+
+test "a new definition turns earlier text into links" {
+    let document = edited("[a]\n\nend", 8, 8, "\n\n[a]: /u")
+    assert document.blocks() == parse("[a]\n\nend\n\n[a]: /u").blocks()
+    assert document.blocks()[0].content is .Paragraph { .. }
+}
+
+test "a range outside the text is refused" {
+    let document = parse("é")
+    let refused = try document.replace(Replacement { range: Range { start: 1, end: 2 }, text: "" })
+    assert refused.is_err()
+    assert document.source() == "é"
+}
+
+priv fn same_as_whole(document: Document) -> bool {
+    let whole = parse(document.source().to_owned())
+    document.blocks() == whole.blocks() && document.headings() == whole.headings()
+}
+
+test "a long document edited in place equals the same text parsed whole" (seed: u64) {
+    let randomness = Randomness { state: seed + 11 }
+    for _ in 0..6 {
+        let document = parse(random_rich_source(mut randomness, 1200))
+        for _ in 0..12 {
+            let length = document.source().len()
+            let start = document.source().floor_char_boundary(next_below(mut randomness, length + 1))
+            let reach: u64 = if next_below(mut randomness, 4) == 0 { 4000 } else { 6 }
+            let end = std.num.max(start, document.source().floor_char_boundary(std.num.min(start + next_below(mut randomness, reach), length)))
+            let text = random_rich_source(mut randomness, if next_below(mut randomness, 4) == 0 { 300 } else { 3 })
+            let _ = document.replace(Replacement { range: Range { start, end }, text })?
+            assert same_as_whole(document)
+        }
+    }
+}
+
+test "a document read in parts equals the same text read at once, whatever is edited meanwhile" (seed: u64) {
+    let randomness = Randomness { state: seed + 17 }
+    for _ in 0..40 {
+        let document = open(random_rich_source(mut randomness, 120), 0)
+        for _ in 0..6 {
+            let length = document.source().len()
+            let start = document.source().floor_char_boundary(next_below(mut randomness, length + 1))
+            let known = document.count()
+            let change = document.replace(Replacement { range: Range { start, end: start }, text: random_rich_source(mut randomness, 2) })?
+            assert document.count() == known + change.inserted - change.removed
+            let _ = document.read_past(document.read_end() + 40)
+        }
+        let _ = document.read_past(document.source().len())
+        assert document.is_whole()
+        assert same_as_whole(document)
+    }
+}
+
+test "opening a document reads the first part and leaves the rest for later" {
+    let document = open(std.text.repeat("one paragraph\n\n", 50), 100)
+    assert document.count() == 7
+    assert !document.is_whole()
+    let read = document.read_past(200)
+    assert read == BlockChange { first: 7, removed: 0, inserted: 7, link_targets: .Kept }
+}
+
+test "a definition renamed far away changes only which text is a link" {
+    let source = "[one] and [two]\n\n${std.text.repeat("words\n\n", 300)}[one]: /u\n"
+    let at = source.len() - 5
+    let document = parse(source)
+    let change = document.replace(Replacement { range: Range { start: at - 4, end: at - 1 }, text: "two" })?
+    assert change.first > 290 && change.link_targets == .Changed
+    assert same_as_whole(document)
+}
+
+test "removing one of two definitions of a label keeps its links" {
+    let document = parse("[a]\n\n[a]: /u\n\n[a]: /v\n")
+    let _ = document.replace(Replacement { range: Range { start: 5, end: 14 }, text: "" })?
+    assert document.definition("a") is .Some(_)
+    assert same_as_whole(document)
+}

@@ -1,0 +1,43 @@
+namespace boobs.gaze
+
+// The default Blood suite must work on machines with no Python installation.
+// An explicitly supplied test interpreter exercises the real std.sys pipes.
+@timeout(ms: 5000)
+test "gaze isolated launch and optional camera-free child: no model, crash, hung shutdown" {
+    provide { std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs } {
+        let dir = std.sys.Fs.resolve("tools/gaze")?
+        let cmd = launch_command(dir, "")
+        assert (cmd.env ?? []).contains("EYETRAX_FACE_LANDMARKER_MODEL=")
+        let .Some(python) = std.sys.Env.var_non_empty("BOOBS_GAZE_TEST_PYTHON") else { return }
+        assert std.path.OsPath.from_str(python).is_absolute()
+        cmd.program = python.clone()
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stderr = .Null
+        let input = std.sync.Channel.new<Command>(1)
+        let output = std.sync.Channel.new<Event>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        let generation: u64 = 1
+        let start = Command { action: .Start, generation }
+        for mode in 0..3u64 {
+            if mode == 1 { cmd.args = ["-IBSu", "-c", "raise SystemExit(7)"] }
+            if mode == 2 {
+                cmd.args = ["-IBSu", "-c", "import time; time.sleep(15)"]
+                assert input.try_send(Command { action: .Off, generation: 2 }).is_ok()
+            }
+            let child = std.sys.spawn_io(cmd, opts)?
+            let next = supervise(move child, input, output, start, mut generation)
+            if mode == 2 {
+                let .Some(c) = next else { assert false; return }
+                assert c.action == .Off
+            } else {
+                assert next.is_none()
+                let s = State {}
+                apply(mut s, output.recv()?)
+                assert !s.valid && !s.live
+                if mode == 0 { assert s.status.contains("MODEL") }
+                if mode == 1 { assert s.status == "Tracker stopped" }
+            }
+        }
+    }
+}

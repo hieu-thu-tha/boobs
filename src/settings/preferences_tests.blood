@@ -1,0 +1,59 @@
+namespace boobs.settings
+
+test "persist and restart with nonsecret layout, workspace and loopback preferences" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-settings")?
+        defer std.r#test.TempDir.close(move temp)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", temp.path())
+            std.sys.Env.Test.set("APPDATA", temp.path())
+            let prefs = Preferences {
+                root: temp.path(), recent: [temp.path()], rail: false, pane: 536, font: 16,
+                server: "http://127.0.0.1:4321", device: 1, theme: "light"
+            }
+            assert load() == Preferences {}
+            assert save(prefs) == ""
+            assert load() == prefs
+            prefs.pane = 600
+            assert save(prefs) == ""
+            assert load() == prefs
+            let files = std.sys.Fs.list(temp.join("boobs")?)?
+            assert files.len() == 1 && files[0].name == "settings.json"
+        }
+    }
+}
+
+test "unknown version or malformed file survives reads and later save attempts" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/boobs")?
+        let path = "/config/boobs/settings.json"
+        for raw in ["{", r#"{"version":2,"prefs":{"pane":600}}"#, r#"{"version":1,"prefs":{"font":"wrong"}}"#] {
+            std.sys.write_text(path, raw)?
+            let defaults = load()
+            assert defaults.pane == 420 && defaults.font == 14 && defaults.rail
+            assert !save(Preferences { font: 18 }).is_empty()
+            assert std.sys.Fs.read_text(path)? == raw
+        }
+    }
+}
+
+test "settings discard unsafe server input and validate ranges before serialization" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        for raw in [
+            "http://example.invalid:1234", "http://marker@localhost:1234",
+            "http://localhost:1234/path", "http://localhost:1234?marker",
+            "http://localhost:1234/#marker", "http://localhost:0", "http://localhost:65536"
+        ] {
+            let prefs = Preferences { server: raw.clone(), pane: 0, font: 999, device: 999 }
+            assert save(prefs) == ""
+            assert load() == Preferences {}
+            assert !std.sys.Fs.read_text("/config/boobs/settings.json")?.contains(raw)
+        }
+        assert save(Preferences { server: "http://[::1]:9000/", recent: ["/a", "/a", "relative", "/b"] }) == ""
+        let restored = load()
+        assert restored.server == "http://[::1]:9000"
+        assert restored.recent.len() == 2 && restored.recent[1] == "/b"
+    }
+}

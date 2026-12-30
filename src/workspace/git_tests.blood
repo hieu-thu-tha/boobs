@@ -1,0 +1,50 @@
+namespace boobs.workspace
+
+test "diff handles unborn branches, tracked and untracked work without changing the index" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-git")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.join("project with spaces")?
+        std.sys.Fs.make_dir_all(root)?
+        let request = Request { action: .Diff, root: root.clone(), generation: 42 }
+        let _ = std.sys.Process.run(git_command(root, ["init", "-b", "sample"]))?
+        let tracked_file = std.path.join(root, "tracked.txt")
+        std.sys.write_text(tracked_file, "first\n")?
+        std.sys.write_text(std.path.join(root, ".gitignore"), "ignored.txt\n")?
+        let _ = std.sys.Process.run(git_command(root, ["add", "--", "tracked.txt", ".gitignore"]))?
+        let initial = handle(request)
+        assert initial.error == ""
+        assert initial.branch == "sample" && initial.text.contains("+first")
+        let _ = std.sys.Process.run(git_command(root, [
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base"
+        ]))?
+        let clean = handle(request)
+        assert clean.error == "" && clean.status == "" && clean.text == ""
+        std.sys.write_text(tracked_file, "second\n")?
+        std.sys.write_text(std.path.join(root, "-new file"), "untracked line\n")?
+        std.sys.write_text(std.path.join(root, "ignored.txt"), "must not appear\n")?
+        let index = std.path.join(root, ".git/index")
+        let before = std.sys.Fs.read(index)?
+        let changed = handle(request)
+        assert changed.error == ""
+        assert changed.branch == "sample" && changed.generation == 42 && changed.path == root
+        assert changed.status.contains(" M tracked.txt") && changed.status.contains("?? ")
+        assert changed.text.contains("@@") && changed.text.contains("-first") && changed.text.contains("+second")
+        assert changed.text.contains("--- /dev/null") && changed.text.contains("+untracked line")
+        assert !changed.status.contains("ignored.txt") && !changed.text.contains("must not appear")
+        assert std.sys.Fs.read(index)? == before
+        let sub = std.path.join(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(sub, "only here"), "inside\n")?
+        std.sys.Fs.write(std.path.join(sub, "too-big"), Vec.filled(MAX_DIFF + 1, 65))?
+        let subset = handle(Request { action: .Diff, root: sub })
+        assert subset.error == "" && subset.branch == "sample"
+        assert subset.status.contains("too-big") && !subset.status.contains("tracked.txt")
+        assert subset.text.contains("+inside") && !subset.text.contains("+second")
+        assert subset.text.contains("omitted")
+        std.sys.Fs.write(tracked_file, Vec.filled(MAX_DIFF + 1, 65))?
+        let partial = handle(request)
+        assert partial.error == "" && partial.branch == "sample"
+        assert partial.status.contains(" M tracked.txt") && partial.text.contains("Incomplete diff")
+    }
+}

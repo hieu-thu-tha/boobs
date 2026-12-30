@@ -1,0 +1,159 @@
+namespace boobs.transcript
+
+/// One text part of one message. Each section corresponds to a Vlad top-level block.
+pub struct Body {
+    priv document: markdown.Document
+    priv sections: Vec<Vec<Part>>
+}
+
+pub fn parse(text: str) -> Body {
+    let b = Body { document: markdown.parse(text.clone()), sections: [] }
+    rebuild(mut b, 0)
+    b
+}
+
+pub fn source(b: Body) -> view str { b.document.source() }
+
+pub fn append(mut b: Body, delta: str) {
+    if delta.is_empty() { return }
+    let end = source(b).len()
+    let change = b.document.replace(markdown.Replacement {
+        range: markdown.Range { start: end, end }
+        text: delta.clone()
+    }) catch {
+        markdown.InvalidRange { .. } => {
+            // EOF is a UTF-8 boundary. Preserve the delta even if the engine rejects it.
+            b = parse("${source(b)}$delta")
+            return
+        }
+    }
+    // A new reference definition can retroactively turn ordinary text into a link.
+    rebuild(mut b, if change.link_targets == .Changed { 0 } else { change.first })
+}
+
+priv fn rebuild(mut b: Body, first: u64) {
+    b.sections.truncate(first)
+    for i in first..b.document.count() {
+        let parts: Vec<Part> = []
+        block(mut parts, source(b), b.document.block(i), Margin {})
+        b.sections.push(move parts)
+    }
+}
+
+priv const FOREGROUND: u32 = 0xe5e7eb
+priv const MUTED: u32 = 0xa2aab6
+priv const MINT: u32 = 0x89e1bc
+
+@derive(Copy, Eq) priv struct Ink {
+    priv face: u8 = ui.FACE_REGULAR
+    priv rgb: u32 = FOREGROUND
+    priv strike: bool = false
+    priv highlight: bool = false
+}
+
+@derive(Copy, Eq) priv struct Span { priv end: u64, priv ink: Ink }
+@derive(Copy, Eq) priv struct Margin { priv depth: u64 = 0, priv quoted: bool = false }
+@derive(Copy, Eq) priv enum Kind { Prose, Code, Rule }
+
+@derive(Eq) priv struct Part {
+    priv margin: Margin
+    priv marker: str = ""
+    priv kind: Kind = .Prose
+    priv language: str = ""
+    priv text: str = ""
+    priv spans: Vec<Span> = []
+}
+
+priv fn block(mut out: Vec<Part>, text: str, node: markdown.Block, margin: Margin) {
+    let base = Ink { rgb: if margin.quoted { MUTED } else { FOREGROUND } }
+    match node.content {
+        .Paragraph { inlines } | .Heading { inlines, .. } => {
+            let p = Part { margin }
+            let ink = if node.content is .Heading { .. } { Ink { face: ui.FACE_BOLD, ..base } } else { base }
+            inline_text(mut p, text, inlines, ink)
+            if !p.text.is_empty() { out.push(move p) }
+        }
+        .Quote { blocks } | .Callout { blocks, .. } | .Footnote { blocks, .. } => {
+            let inner = Margin { quoted: true, ..margin }
+            if node.content is .Callout { kind, .. } {
+                let title = Part { margin: inner }
+                title.write("$kind", Ink { face: ui.FACE_SEMIBOLD, rgb: MINT })
+                out.push(move title)
+            }
+            for child in blocks { block(mut out, text, child, inner) }
+        }
+        .List { numbering, items, .. } => {
+            for i in 0..items.len() {
+                let first = out.len()
+                let inner = Margin { depth: margin.depth + 1, ..margin }
+                for child in items[i].blocks { block(mut out, text, child, inner) }
+                if out.len() > first {
+                    out[first].marker = if items[i].task is .Some(task) {
+                        if task.state == .Done { "☑" } else { "☐" }
+                    } else if numbering is .Ordered { first: n } { "${n + i}." } else { "•" }
+                }
+            }
+        }
+        .Table { header, rows, .. } => {
+            table_row(mut out, text, header, margin, Ink { face: ui.FACE_SEMIBOLD, ..base })
+            for row in rows { table_row(mut out, text, row, margin, base) }
+        }
+        .Code { origin, lines } => {
+            let language = if origin is .Fenced { language: .Some(r) } { r.text(text).to_owned() } else { "Code" }
+            out.push(Part { margin, kind: .Code, language, text: markdown.code_text(text, lines) })
+        }
+        .Mermaid { lines } | .Mathematics { lines } | .Html { lines } | .FrontMatter { lines } => {
+            let language = match node.content {
+                .Mermaid { .. } => "mermaid"
+                .Mathematics { .. } => "math"
+                .Html { .. } => "html"
+                _ => "yaml"
+            }
+            out.push(Part { margin, kind: .Code, language, text: markdown.code_text(text, lines) })
+        }
+        .Rule => out.push(Part { margin, kind: .Rule })
+        .Definition { .. } => {}
+    }
+}
+
+priv fn table_row(mut out: Vec<Part>, text: str, row: markdown.TableRow, margin: Margin, ink: Ink) {
+    let p = Part { margin }
+    for i in 0..row.cells.len() {
+        if i > 0 { p.write("  │  ", Ink { rgb: MUTED }) }
+        inline_text(mut p, text, row.cells[i].inlines, ink)
+    }
+    out.push(move p)
+}
+
+priv fn Part.write(mut p: Part, text: str, ink: Ink) {
+    if text.is_empty() { return }
+    p.text.push(text)
+    let n = p.spans.len()
+    if n > 0 && p.spans[n - 1].ink == ink {
+        p.spans[n - 1].end = p.text.len()
+    } else {
+        p.spans.push(Span { end: p.text.len(), ink })
+    }
+}
+
+priv fn inline_text(mut p: Part, text: str, items: [markdown.Inline], ink: Ink) {
+    for i in 0..items.len() {
+        let item = items[i]
+        match item.content {
+            .Text | .FootnoteReference { .. } => p.write(item.range.text(text), ink)
+            .Emphasis { inlines } => inline_text(mut p, text, inlines, Ink { face: ui.FACE_MEDIUM, ..ink })
+            .Strong { inlines } => inline_text(mut p, text, inlines, Ink { face: ui.FACE_BOLD, ..ink })
+            .Highlight { inlines } => inline_text(mut p, text, inlines, Ink { highlight: true, ..ink })
+            .Strike { inlines } => inline_text(mut p, text, inlines, Ink { strike: true, rgb: MUTED, ..ink })
+            .Link { inlines, .. } => inline_text(mut p, text, inlines, Ink { rgb: MINT, ..ink })
+            .Image { inlines, .. } => {
+                let alt = markdown.alternative_text(text, inlines)
+                p.write(if alt.is_empty() { "[image]" } else { alt }, Ink { rgb: MUTED, ..ink })
+            }
+            .Code { .. } | .Mathematics { .. } => p.write(markdown.plain_text(text, items[i..i + 1]), Ink { face: ui.FACE_MONO, rgb: MINT, ..ink })
+            .Autolink { .. } => p.write(markdown.plain_text(text, items[i..i + 1]), Ink { rgb: MINT, ..ink })
+            .Html { .. } => p.write(item.range.text(text), Ink { rgb: MUTED, ..ink })
+            _ => p.write(markdown.plain_text(text, items[i..i + 1]), ink)
+        }
+    }
+}

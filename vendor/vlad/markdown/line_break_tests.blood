@@ -1,0 +1,102 @@
+namespace markdown
+
+priv fn enter(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, break_line(marked.document, marked.selection, .Paragraph))
+}
+
+priv fn line_enter(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, break_line(marked.document, marked.selection, .Line))
+}
+
+priv fn soft_enter(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, break_line(marked.document, marked.selection, .Continuation))
+}
+
+test "Enter in a paragraph starts a new paragraph" {
+    assert enter("ab¦cd") == "ab\n\n¦cd"
+    assert enter("ab¦\ncd") == "ab\n\n¦cd"
+}
+
+test "Enter replaces the selected text" {
+    assert enter("ab«cd»ef") == "ab\n\n¦ef"
+}
+
+test "Enter in a list starts the next item" {
+    assert enter("- a¦") == "- a\n- ¦"
+    assert enter("* a¦b") == "* a\n* ¦b"
+    assert enter("  + a¦") == "  + a\n  + ¦"
+}
+
+test "Enter in a numbered list writes the next number and renumbers the items below" {
+    assert enter("1. a¦\n2. b\n3. c") == "1. a\n2. ¦\n3. b\n4. c"
+    assert enter("9) a¦") == "9) a\n10) ¦"
+}
+
+test "Enter in a task starts an open task" {
+    assert enter("- [x] a¦") == "- [x] a\n- [ ] ¦"
+}
+
+test "Enter on an empty item leaves the list" {
+    assert enter("- a\n- ¦") == "- a\n\n¦"
+    assert enter("> - a\n> - ¦") == "> - a\n>\n> ¦"
+    assert enter("- [ ] ¦") == "\n¦"
+}
+
+test "Enter on an empty nested item moves it to the parent list" {
+    assert enter("1. a\n   - b\n   - ¦") == "1. a\n   - b\n2. ¦"
+}
+
+test "Enter in a quote starts a new paragraph of the quote" {
+    assert enter("> a¦") == "> a\n>\n> ¦"
+    assert enter("> > a¦") == "> > a\n> >\n> > ¦"
+}
+
+test "Enter on an empty quote line leaves one level of the quote" {
+    assert enter("> a\n> ¦") == "> a\n\n¦"
+    assert enter("> > a\n> > ¦") == "> > a\n>\n> ¦"
+}
+
+test "Enter in source mode adds one line and keeps the quote" {
+    assert line_enter("> a¦") == "> a\n> ¦"
+    assert line_enter("- a¦") == "- a\n- ¦"
+}
+
+test "Enter in source mode leaves plain text to the editor" {
+    assert line_enter("a¦b") == "nothing happens"
+}
+
+test "a soft break stays inside the item or quote" {
+    assert soft_enter("- a¦b") == "- a\n  ¦b"
+    assert soft_enter("> a¦") == "> a\n> ¦"
+    assert soft_enter("10. a¦") == "10. a\n    ¦"
+}
+
+test "Enter after an opening fence closes it" {
+    assert enter("```rust¦") == "```rust\n¦\n```"
+    assert enter("~~~~¦") == "~~~~\n¦\n~~~~"
+    assert enter("$$$$¦") == "$$$$\n¦\n$$$$"
+    assert enter("> ```¦") == "> ```\n> ¦\n> ```"
+}
+
+test "Enter after a fence that is already closed closes nothing" {
+    assert enter("```rust¦\na\n```") == "nothing happens"
+}
+
+test "Enter inside code is left to the editor" {
+    assert enter("```\na¦\n```") == "nothing happens"
+}
+
+test "Enter keeps Windows line endings" {
+    assert enter("- a¦\r\n- b") == "- a\r\n- ¦\r\n- b"
+}
+
+test "Enter in a table moves to the row below" {
+    assert enter("| a¦ |\n|---|\n| b |") == "| a |\n|---|\n| «b» |"
+}
+
+test "Enter before a heading text pushes the heading down" {
+    assert enter("# ¦a") == "\n# ¦a"
+}

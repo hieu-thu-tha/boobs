@@ -1,0 +1,43 @@
+namespace markdown
+
+priv fn titles_and_sections(source: str) -> str {
+    let document = parse(source.clone())
+    let lines = ""
+    for entry in document.outline() {
+        let level: u64 = entry.level
+        lines.push("${level} ${entry.title} #${entry.anchor} ${entry.section.start}..${entry.section.end}\n")
+    }
+    lines
+}
+
+test "the outline names each heading and the section it opens" {
+    assert titles_and_sections("# A *b*\n\n## C\n\nx\n\n# D\n") == "1 A b #a-b 0..18\n2 C #c 9..18\n1 D #d 18..22\n"
+}
+
+test "headings with one title get different anchors" {
+    assert titles_and_sections("# A\n# A\n# A-1\n") == "1 A #a 0..4\n1 A #a-1 4..8\n1 A-1 #a-1-1 8..14\n"
+}
+
+test "an anchor keeps letters and drops punctuation" {
+    assert titles_and_sections("# Olá, C++ é ok!") == "1 Olá, C++ é ok! #olá-c-é-ok 0..18\n"
+}
+
+priv fn words(source: str) -> u64 {
+    parse(source.clone()).word_count()
+}
+
+test "words are counted without marks, addresses and list numbers" {
+    assert words("1. one **two**\n2. [three](https://x.org/a/b)\n") == 3
+}
+
+test "a word keeps its apostrophe, hyphen and decimals" {
+    assert words("don't well-known 1.5 end.") == 4
+}
+
+test "each Chinese or Japanese character counts as one word" {
+    assert words("你好 world") == 3
+}
+
+test "front matter, diagrams and formulas are not words" {
+    assert words("---\ntitle: a\n---\n\nb\n\n```mermaid\ngraph TD\n```\n\n$$$$\nx y\n$$$$\n") == 1
+}

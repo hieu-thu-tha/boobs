@@ -1,0 +1,133 @@
+namespace markdown
+
+priv const LONGEST_LABEL: u64 = 999
+priv const DEEPEST_PARENTHESES: u64 = 32
+
+@derive(Copy) priv struct Delimited { priv inner: Range, priv end: u64 }
+
+priv fn past_spacing_and_line_ending(text: [u8], from: u64) -> u64 {
+    let offset = after_spacing(text, from, text.len())
+    if offset < text.len() && text[offset] == '\n' {
+        after_spacing(text, offset + 1, text.len())
+    } else {
+        offset
+    }
+}
+
+priv fn is_escape(text: [u8], at: u64) -> bool {
+    text[at] == '\\' && at + 1 < text.len() && is_ascii_punctuation(text[at + 1])
+}
+
+priv fn scan_label(text: [u8], at: u64) -> Option<Delimited> {
+    if at >= text.len() || text[at] != '[' { return .None }
+    let offset = at + 1
+    let has_content = false
+    while offset < text.len() && text[offset] != ']' {
+        if text[offset] == '[' || offset - at > LONGEST_LABEL { return .None }
+        if is_escape(text, offset) { offset += 1 }
+        if !is_whitespace(text[offset]) { has_content = true }
+        offset += 1
+    }
+    if offset >= text.len() || !has_content { return .None }
+    .Some(Delimited { inner: Range { start: at + 1, end: offset }, end: offset + 1 })
+}
+
+priv fn scan_destination(text: [u8], at: u64) -> Option<Delimited> {
+    if at < text.len() && text[at] == '<' { return scan_pointed_destination(text, at) }
+    let offset = at
+    let depth: u64 = 0
+    while offset < text.len() && text[offset] > ' ' && text[offset] != 127 {
+        if is_escape(text, offset) {
+            offset += 2
+            continue
+        }
+        if text[offset] == '(' {
+            depth += 1
+            if depth > DEEPEST_PARENTHESES { return .None }
+        }
+        if text[offset] == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        offset += 1
+    }
+    if depth > 0 { return .None }
+    .Some(Delimited { inner: Range { start: at, end: offset }, end: offset })
+}
+
+priv fn scan_pointed_destination(text: [u8], at: u64) -> Option<Delimited> {
+    let offset = at + 1
+    while offset < text.len() && text[offset] != '>' {
+        if text[offset] == '<' || text[offset] == '\n' { return .None }
+        offset += if is_escape(text, offset) { 2 } else { 1 }
+    }
+    if offset >= text.len() { return .None }
+    .Some(Delimited { inner: Range { start: at + 1, end: offset }, end: offset + 1 })
+}
+
+priv fn scan_title(text: [u8], at: u64) -> Option<Delimited> {
+    if at >= text.len() { return .None }
+    let opening = text[at]
+    if opening != '"' && opening != '\'' && opening != '(' { return .None }
+    let closing: u8 = if opening == '(' { ')' } else { opening }
+    let offset = at + 1
+    while offset < text.len() && text[offset] != closing {
+        if opening == '(' && text[offset] == '(' { return .None }
+        offset += if is_escape(text, offset) { 2 } else { 1 }
+    }
+    if offset >= text.len() { return .None }
+    .Some(Delimited { inner: Range { start: at + 1, end: offset }, end: offset + 1 })
+}
+
+@derive(Copy) priv struct LinkTail {
+    priv destination: Range
+    priv title: Option<Range>
+    priv end: u64
+}
+
+priv fn scan_link_tail(text: [u8], at: u64) -> Option<LinkTail> {
+    if at >= text.len() || text[at] != '(' { return .None }
+    let .Some(destination) = scan_destination(text, past_spacing_and_line_ending(text, at + 1)) else { return .None }
+    let after_destination = past_spacing_and_line_ending(text, destination.end)
+    let title = if after_destination > destination.end { scan_title(text, after_destination) } else { Option<Delimited>.None }
+    let end = if title is .Some(found) { past_spacing_and_line_ending(text, found.end) } else { after_destination }
+    if end >= text.len() || text[end] != ')' { return .None }
+    .Some(LinkTail { destination: destination.inner, title: inner_of(title), end: end + 1 })
+}
+
+priv fn inner_of(found: Option<Delimited>) -> Option<Range> {
+    if found is .Some(delimited) { .Some(delimited.inner) } else { .None }
+}
+
+@derive(Copy) priv struct DefinitionSyntax {
+    priv label: Range
+    priv destination: Range
+    priv title: Option<Range>
+    priv end: u64
+}
+
+priv fn scan_definition(text: [u8], at: u64) -> Option<DefinitionSyntax> {
+    let .Some(label) = scan_label(text, at) else { return .None }
+    if label.end >= text.len() || text[label.end] != ':' { return .None }
+    let destination_start = past_spacing_and_line_ending(text, label.end + 1)
+    let .Some(destination) = scan_destination(text, destination_start) else { return .None }
+    if destination.end == destination_start { return .None }
+    let title_start = past_spacing_and_line_ending(text, destination.end)
+    if title_start > destination.end && scan_title(text, title_start) is .Some(title) {
+        if line_ending_after(text, title.end) is .Some(end) {
+            return .Some(DefinitionSyntax {
+                label: label.inner,
+                destination: destination.inner,
+                title: .Some(title.inner),
+                end,
+            })
+        }
+    }
+    let .Some(end) = line_ending_after(text, destination.end) else { return .None }
+    .Some(DefinitionSyntax { label: label.inner, destination: destination.inner, title: .None, end })
+}
+
+priv fn line_ending_after(text: [u8], from: u64) -> Option<u64> {
+    let offset = after_spacing(text, from, text.len())
+    if offset == text.len() || text[offset] == '\n' { .Some(offset) } else { .None }
+}

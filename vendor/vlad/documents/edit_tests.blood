@@ -1,0 +1,65 @@
+namespace documents
+
+priv fn replacing(start: u64, end: u64, text: str) -> Replacement { Replacement { start, end, text: text.clone() } }
+
+test "an edit replaces several places at once, all measured in the text before it" {
+    let text = Text.new("um dois três")
+    text.apply(Edit.new(Revision { number: 0 }, [replacing(8, 13, "3"), replacing(0, 2, "1")])?)?
+    assert text.to_str() == "1 dois 3"
+}
+
+test "two insertions at the same place keep the order they were given in" {
+    let text = Text.new("ab")
+    text.apply(Edit.new(Revision { number: 0 }, [replacing(1, 1, "x"), replacing(1, 1, "y")])?)?
+    assert text.to_str() == "axyb"
+}
+
+test "an edit is refused when its replacements overlap" {
+    let refused = try Edit.new(Revision { number: 0 }, [replacing(0, 3, "a"), replacing(2, 4, "b")])
+    assert refused.err() == .Some(MalformedEdit.Overlapping { offset: 2 })
+}
+
+test "an edit is refused when a replacement ends before it starts" {
+    let refused = try Edit.new(Revision { number: 0 }, [replacing(3, 1, "a")])
+    assert refused.err() == .Some(MalformedEdit.Reversed { start: 3, end: 1 })
+}
+
+test "an edit inside a character is refused and leaves the text alone" {
+    let text = Text.new("ação")
+    let edit = Edit.new(Revision { number: 0 }, [replacing(0, 1, "A"), replacing(2, 2, "x")])?
+    assert (try text.apply(edit)).err() == .Some(InvalidPosition.InsideCharacter { offset: 2 })
+    assert text.to_str() == "ação"
+}
+
+test "text agrees with a simple string after any edits" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let expected = random_text(mut random, 30000)
+    let text = Text.new(expected)
+    for _ in 0..60 {
+        let replacements = random_replacements(mut random, expected)
+        let changed = replaced_in(expected, replacements)
+        text.apply(Edit.new(Revision { number: 0 }, replacements)?)?
+        expected = changed
+        assert text.holds(expected)
+        assert text.len() == expected.len()
+        assert text.line_count() == expected.count("\n") + 1
+    }
+    assert text.to_str() == expected
+}
+
+test "text agrees with a simple string while it shrinks to nothing and grows again" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let expected = random_text(mut random, 20000)
+    let text = Text.new(expected)
+    while !expected.is_empty() {
+        let start = random_boundary(mut random, expected, 0)
+        let end = expected.floor_char_boundary(std.num.min(start + 9000, expected.len()))
+        let first = if start == end { 0u64 } else { start }
+        expected = replaced_in(expected, [replacing(first, end, "")])
+        text.apply(Edit.new(Revision { number: 0 }, [replacing(first, end, "")])?)?
+        assert text.holds(expected)
+        assert text.line_count() == expected.count("\n") + 1
+    }
+    text.apply(Edit.new(Revision { number: 0 }, [replacing(0, 0, "de novo\n")])?)?
+    assert text.to_str() == "de novo\n"
+}

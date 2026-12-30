@@ -1,0 +1,71 @@
+namespace markdown
+
+@derive(Eq, Show) pub struct OutlineEntry {
+    pub level: HeadingLevel
+    pub title: str
+    pub anchor: str
+    pub range: Range
+    pub section: Range
+}
+
+pub fn Document.outline(document: Document) -> Vec<OutlineEntry> {
+    let source = document.source()
+    let entries: Vec<OutlineEntry> = []
+    let taken: Map<str, u64> = Map.new()
+    let open: Vec<u64> = []
+    for heading in document.headings() {
+        let range = document.range(heading.block)
+        close_sections(mut entries, mut open, heading.level, range.start)
+        let title = document.heading_title(heading.block)
+        let anchor = free_anchor(mut taken, anchor_of(title))
+        let section = Range { start: range.start, end: source.len() }
+        open.push(entries.len())
+        entries.push(OutlineEntry { level: heading.level, title, anchor, range, section })
+    }
+    entries
+}
+
+pub fn Document.heading_title(document: Document, index: u64) -> str {
+    let block = document.block(index)
+    let .Heading { inlines, .. } = block.content else { return "" }
+    plain_text(document.source(), inlines).replace("\n", " ")
+}
+
+priv fn close_sections(mut entries: Vec<OutlineEntry>, mut open: Vec<u64>, level: HeadingLevel, position: u64) {
+    while open.len() > 0 && entries[open[open.len() - 1]].level >= level {
+        entries[open[open.len() - 1]].section.end = position
+        open.truncate(open.len() - 1)
+    }
+}
+
+priv fn anchor_of(title: str) -> str {
+    let anchor = ""
+    let lowered = title.lower()
+    let position: u64 = 0
+    while position < lowered.len() {
+        let next = position + std.text.decode_char(lowered, position).len
+        if lowered.byte(position) == ' ' {
+            anchor.push("-")
+        } else if is_word_at(lowered, position) || lowered.byte(position) == '-' || lowered.byte(position) == '_' {
+            anchor.push(lowered[position..next])
+        }
+        position = next
+    }
+    anchor
+}
+
+priv fn is_word_at(text: str, position: u64) -> bool {
+    class_at(text, position) == .Word
+}
+
+priv fn free_anchor(mut taken: Map<str, u64>, wanted: str) -> str {
+    let anchor = wanted.clone()
+    let suffix = taken.get_cloned(wanted) ?? 0
+    while taken.contains(anchor) {
+        suffix += 1
+        anchor = "${wanted}-${suffix}"
+    }
+    taken.insert(wanted.clone(), suffix)
+    if suffix > 0 { taken.insert(anchor.clone(), 0) }
+    anchor
+}

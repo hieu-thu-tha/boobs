@@ -1,0 +1,69 @@
+namespace boobs.workspace
+
+priv const MAX_TEXT: u64 = 2097152
+
+priv fn resolve(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\x00") {
+        fail Problem { message: "Choose an absolute project path." }
+    }
+    std.path.resolve(path) ?? fail Problem { message: "Cannot resolve this path." }
+}
+
+// Compare the real paths so that a symlinked parent cannot escape the selected
+// project. Keep the caller's spelling in events and tree entries.
+priv fn project_path(root: str, path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let base = resolve(root)?
+    let target = resolve(path)?
+    if target != base && !std.path.is_under_in(std.path.host_flavor(), target, base) {
+        fail Problem { message: "Path is outside the selected project." }
+    }
+    target
+}
+
+priv fn list(root: str, path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
+    let directory = project_path(root, path)?
+    let items = std.sys.Fs.list(directory) ?? fail Problem { message: "Cannot list this directory." }
+    let entries: Vec<Entry> = []
+    for item in items {
+        if item.name == ".git" || !(item.kind is .File | .Dir) { continue }
+        entries.push(Entry {
+            name: item.name.clone()
+            path: std.path.join_in(std.path.host_flavor(), path, item.name)
+            folder: item.kind is .Dir
+        })
+    }
+    entries.sort_by { a, b =>
+        if a.folder == b.folder { a.name.cmp(b.name) } else { b.folder.cmp(a.folder) }
+    }
+    entries
+}
+
+priv fn read_text(path: str, target: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let info = std.sys.Fs.lstat(path) ?? fail Problem { message: "File is missing or inaccessible." }
+    if !(info.kind is .File) { fail Problem { message: "Only regular files can be edited." } }
+    if info.len > MAX_TEXT { fail Problem { message: "File exceeds the 2 MiB editing limit." } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, MAX_TEXT)
+        ?? fail Problem { message: "Cannot read this file." }
+    let text = bytes.to_str() ?? fail Problem { message: "File is not UTF-8 text." }
+    if text.contains("\x00") { fail Problem { message: "Binary files cannot be edited." } }
+    text
+}
+
+priv fn file(request: Request, mut event: Event) needs { std.sys.Fs } fails { Problem } {
+    let target = project_path(request.root, request.path)?
+    let disk = read_text(request.path, target)?
+    if request.action is .Read {
+        event.text = disk
+        return
+    }
+    if !request.force && disk != request.original {
+        event.conflict = true
+        event.text = disk
+        return
+    }
+    if request.text.len() > MAX_TEXT || request.text.contains("\x00") {
+        fail Problem { message: "Save requires UTF-8 text up to 2 MiB without NUL characters." }
+    }
+    std.sys.write_text(target, request.text) ?? fail Problem { message: "Cannot save this file." }
+    event.text = request.text.clone()
+}

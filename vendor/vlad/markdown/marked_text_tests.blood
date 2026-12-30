@@ -1,0 +1,27 @@
+namespace markdown
+
+priv struct MarkedText { priv document: Document, priv selection: Selection }
+
+priv fn marked(text: str) -> MarkedText {
+    if text.contains("¦") {
+        let position = text.find("¦") ?? 0
+        return MarkedText { document: parse(text.replace("¦", "")), selection: Selection.caret(position) }
+    }
+    let start = text.find("«") ?? 0
+    let end = text.find("»") ?? text.len()
+    MarkedText {
+        document: parse(text.replace("«", "").replace("»", "")),
+        selection: Selection { anchor: start, head: end - 2 },
+    }
+}
+
+priv fn after_edit(marked: MarkedText, proposed: Option<Edit>) -> str {
+    let .Some(edit) = proposed else { return "nothing happens" }
+    let document = parse(marked.document.source().to_owned())
+    document.apply(edit) catch { InvalidRange { .. } => return "refused" }
+    let source = document.source()
+    let range = edit.selection.range()
+    if range.end > source.len() { return "selection outside the text" }
+    if range.is_empty() { return "${source[..range.start]}¦${source[range.start..]}" }
+    "${source[..range.start]}«${range.text(source)}»${source[range.end..]}"
+}

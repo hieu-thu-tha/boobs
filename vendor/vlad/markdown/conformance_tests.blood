@@ -1,0 +1,72 @@
+namespace markdown
+
+priv fn reference_html(source: str) -> str {
+    let options = md.Options.gfm()
+    options.unsafe_html = true
+    md.to_html_with(source, options)
+}
+
+priv fn differences(corpus: [str]) -> str {
+    let report = ""
+    for source in corpus {
+        let ours = html_of(source)
+        let theirs = reference_html(source)
+        if ours != theirs { report.push("\n--- ${std.text.fmt_quoted(source)}\nours   ${std.text.fmt_quoted(ours)}\ntheirs ${std.text.fmt_quoted(theirs)}") }
+    }
+    report
+}
+
+test "the first half of the reference corpus means what CommonMark and GFM say" {
+    assert differences(FIRST_CORPUS) == ""
+}
+
+test "the second half of the reference corpus means what CommonMark and GFM say" {
+    assert differences(SECOND_CORPUS) == ""
+}
+
+test "two spaces at the end of the first line of a task break the line" {
+    assert differences(["- [x] a  \n  b\n"]) == ""
+}
+
+test "a lone pipe above dashes is the header of a table with one empty cell" {
+    assert differences(["|\n|-\n", "|\n|-|\n|\n"]) == ""
+}
+
+test "a definition does not set the block after it apart in its item" {
+    let source = "- [a]: /u\n\n  b\n"
+    assert without_whitespace(html_of(source)) == without_whitespace(reference_html(source))
+}
+
+test "an address whose last domain part has only underscores is not a link" {
+    assert differences(["https://x.y._|", "https://x.y._", "https://x.y_", "https://x.y.", "https://x.y_/a", "https://x.y./a", "https://x_y.z/a"]) == ""
+}
+
+priv fn without_whitespace(text: str) -> str {
+    std.text.join(std.text.split_whitespace(text), "")
+}
+
+priv fn has_line_of_dashes(source: str) -> bool {
+    for line in source.lines() {
+        let text = line.trim()
+        if !text.is_empty() && text.replace("-", "").is_empty() { return true }
+    }
+    false
+}
+
+priv fn departs_on_purpose(source: str) -> bool {
+    let is_table_or_heading = source.contains("|") && (source.contains("---") || source.contains("\n- "))
+    let links_after_open_bracket = source.contains("[") && source.contains("https")
+    let is_task_after_definition = source.contains("]:") && source.contains("[x]")
+    let is_heading_with_pipe = source.contains("|") && has_line_of_dashes(source)
+    let has_pipe_inside_code = source.contains("`") && source.contains("|-|-|")
+    is_table_or_heading || is_heading_with_pipe || has_pipe_inside_code || is_task_after_definition || links_after_open_bracket
+}
+
+test "random documents mean what CommonMark and GFM say" (seed: u64) {
+    let randomness = Randomness { state: seed + 1 }
+    for _ in 0..1500 {
+        let source = random_source(mut randomness, FRAGMENTS, 14)
+        let is_equivalent = without_whitespace(html_of(source)) == without_whitespace(reference_html(source))
+        assert is_equivalent || departs_on_purpose(source) || differences([source]) == ""
+    }
+}

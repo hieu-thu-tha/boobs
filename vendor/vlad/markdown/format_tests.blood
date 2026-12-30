@@ -1,0 +1,122 @@
+namespace markdown
+
+priv fn strong(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Strong))
+}
+
+priv fn emphasis(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Emphasis))
+}
+
+priv fn strike(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Strike))
+}
+
+priv fn code(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Code))
+}
+
+priv fn link(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Link))
+}
+
+priv fn pasted(text: str, address: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, paste_link(marked.document, marked.selection, address))
+}
+
+test "pasting an address over text makes a link" {
+    assert pasted("a «b» c", "https://x.org") == "a [b](https://x.org)¦ c"
+    assert pasted("«b»", "https://x.org/a_(b)") == "[b](<https://x.org/a_(b)>)¦"
+}
+
+test "pasting is left to the editor when it would not make a link" {
+    assert pasted("a ¦", "https://x.org") == "nothing happens"
+    assert pasted("«b»", "not an address") == "nothing happens"
+    assert pasted("«https://y.org»", "https://x.org") == "nothing happens"
+    assert pasted("[«b»](u)", "https://x.org") == "nothing happens"
+}
+
+test "the selection becomes strong and stays selected" {
+    assert strong("a «b» c") == "a **«b»** c"
+}
+
+test "strong is removed from strong text" {
+    assert strong("a **«b»** c") == "a «b» c"
+    assert strong("a «**b**» c") == "a «b» c"
+    assert strong("**a «b» c**") == "a «b» c"
+}
+
+test "emphasis and strong live together" {
+    assert emphasis("**«a»**") == "***«a»***"
+    assert emphasis("***«a»***") == "**«a»**"
+}
+
+test "strike is added and removed" {
+    assert strike("«a»") == "~~«a»~~"
+    assert strike("~~«a»~~") == "«a»"
+}
+
+test "code containing backticks gets a longer fence" {
+    assert code("«a»") == "`«a»`"
+    assert code("`«a»`") == "«a»"
+}
+
+test "spaces at the ends of the selection stay outside the marks" {
+    assert strong("a« b »c") == "a **«b»** c"
+}
+
+test "strong over partly strong text covers all of it once" {
+    assert strong("«a **b** c»") == "**«a b c»**"
+}
+
+test "each selected paragraph is marked apart" {
+    assert strong("«a\n\nb»") == "**«a**\n\n**b»**"
+    assert strong("- «a\n- b»") == "- **«a**\n- **b»**"
+    assert strong("| «a | b» |\n|---|---|") == "| **«a** | **b»** |\n|---|---|"
+}
+
+test "marks never cross other marks" {
+    assert strong("«a *b» c*") == "**«a *b» c***"
+}
+
+test "without a selection a pair of marks is opened, left and removed" {
+    assert strong("a ¦") == "a **¦**"
+    assert strong("a **¦**") == "a ¦"
+    assert strong("**a¦**") == "**a**¦"
+}
+
+test "code blocks take no marks" {
+    assert strong("```\n«a»\n```") == "nothing happens"
+    assert strong("`a¦b`") == "nothing happens"
+}
+
+test "a link is written around the text and waits for the address" {
+    assert link("a «b»") == "a [b](¦)"
+    assert link("¦") == "[¦]()"
+}
+
+test "a link is undone" {
+    assert link("a [«b»](u) c") == "a «b» c"
+    assert link("a [b¦](u \"t\")") == "a b¦"
+}
+
+priv fn highlight(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_format(marked.document, marked.selection, .Highlight))
+}
+
+test "code over the lines of a quote is removed without joining its lines" {
+    let marked = marked("> `\n> «a»\n> `")
+    assert after_edit(marked, toggle_format(marked.document, marked.selection, .Code)) == "> \n> «a»\n> "
+}
+
+test "highlight is added and removed" {
+    assert highlight("a «b» c") == "a ==«b»== c"
+    assert highlight("a ==«b»== c") == "a «b» c"
+}

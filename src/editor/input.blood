@@ -1,0 +1,221 @@
+namespace boobs.editor
+
+// Positions in Vlad are UTF-8 bytes. Only the viewport and vertical goal are
+// in display cells. Tabs advance four cells; the source retains literal tabs.
+priv fn column(line: str, end: u64) -> u64 {
+    std.text.str_width_range(line, 0, end) + 4 * std.bytes.count_byte(line[0..end], '\t')
+}
+
+priv fn byte_at_column(line: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let x: u64 = 0
+    while at < line.len() && x < col {
+        let next = std.text.next_grapheme(line, at)
+        let w = if line.byte(at) == '\t' { 4u64 } else { std.text.str_width_range(line, at, next) }
+        if (col - x) * 2 < w { break }
+        x += w
+        at = next
+    }
+    at
+}
+
+priv fn caret_column(text: documents.Text, p: documents.Position) -> u64 {
+    let .Some(span) = text.line_span(text.line_of(p)) else { return 0 }
+    column(text.slice(span), std.num.min(span.len(), p.byte() - span.start().byte()))
+}
+
+priv fn reveal_axis(offset: f32, position: u64, extent: u64) -> f32 {
+    if position < offset.to_u64() { return position.to_f32() }
+    if position >= offset.to_u64() + extent { return (position + 1 - extent).to_f32() }
+    offset
+}
+
+priv fn reveal(mut b: Buffer) {
+    let chosen = selection(b)
+    let composing = !b.marked.is_empty()
+    let p = if composing { chosen.span().start() } else { chosen.head }
+    let line = b.doc.text().line_of(p)
+    let col = caret_column(b.doc.text(), p)
+    if composing { col += column(b.marked, b.mark_caret) }
+    b.top = reveal_axis(b.top, line, b.rows)
+    b.left = reveal_axis(b.left, col, b.cols)
+}
+
+priv fn scroll(mut b: Buffer, dx: f32, dy: f32) {
+    let count = b.doc.text().line_count()
+    let limit = count - std.num.min(count, b.rows)
+    b.top = std.num.clamp<f32>(b.top + dy, 0.0, limit.to_f32())
+    if dx == 0.0 { return }
+    let widest: u64 = 0
+    let first = b.top.to_u64()
+    for i in first..std.num.min(count, first + b.rows + 1) {
+        let .Some(span) = b.doc.text().line_span(i) else { continue }
+        let line = b.doc.text().slice(span)
+        widest = std.num.max(widest, column(line, line.len()))
+    }
+    let right = widest + 1 - std.num.min(widest + 1, b.cols)
+    b.left = std.num.clamp<f32>(b.left + dx, 0.0, right.to_f32())
+}
+
+priv fn point(mut b: Buffer, x: f32, y: f32, extend: bool, clicks: u32) {
+    let line = std.num.min(b.doc.text().line_count() - 1, std.num.max<f32>(0.0, std.f32.floor(y) + std.f32.floor(b.top)).to_u64())
+    let .Some(span) = b.doc.text().line_span(line) else { return }
+    let start = span.start().byte()
+    if clicks >= 3 || (clicks > 0 && x < 0.0) {
+        let end = if b.doc.text().line_span(line + 1) is .Some(next) { next.start().byte() } else { b.doc.text().len() }
+        choose(mut b, start, end)
+        return
+    }
+    let row = b.doc.text().slice(span)
+    let col = std.num.max<f32>(0.0, std.f32.round(x) + std.f32.floor(b.left)).to_u64()
+    let at = byte_at_column(row, col)
+    if clicks == 2 {
+        let (lo, hi) = ui.edit_run(row, 0, row.len(), at)
+        choose(mut b, start + lo, start + hi)
+    } else {
+        let anchor = if extend { selection(b).anchor.byte() } else { start + at }
+        choose(mut b, anchor, start + at)
+    }
+}
+
+priv fn horizontal(text: documents.Text, p: documents.Position, right: bool, unit: ui.CaretUnit) -> u64 {
+    let .Some(span) = text.line_span(text.line_of(p)) else { return p.byte() }
+    if unit == .Line { return if right { span.end().byte() } else { span.start().byte() } }
+    if unit == .Word && (if right { p < span.end() } else { p > span.start() }) {
+        let line = text.slice(span)
+        return span.start().byte() + ui.edit_step(line, 0, line.len(), p.byte() - span.start().byte(), right, .Word)
+    }
+    let next = if right { text.next_grapheme(p) } else { text.previous_grapheme(p) }
+    (next ?? p).byte()
+}
+
+priv fn vertical(mut b: Buffer, key: ui.KeyIn, extend: bool) {
+    let chosen = selection(b)
+    let col = b.goal ?? caret_column(b.doc.text(), chosen.head)
+    let line = b.doc.text().line_of(chosen.head)
+    let step = if key == .PageUp || key == .PageDown { b.rows } else { 1u64 }
+    let target = if key == .Up || key == .PageUp {
+        line - std.num.min(step, line)
+    } else {
+        std.num.min(line + step, b.doc.text().line_count() - 1)
+    }
+    let .Some(span) = b.doc.text().line_span(target) else { return }
+    let to = span.start().byte() + byte_at_column(b.doc.text().slice(span), col)
+    choose(mut b, if extend { chosen.anchor.byte() } else { to }, to)
+    b.goal = .Some(col)
+}
+
+priv fn edit_key(key: ui.KeyIn, mods: ui.Mods) -> ui.EditKey {
+    // Native hosts map the primary shortcut key (Ctrl off macOS) to cmd.
+    if mods.cmd && key == (ui.KeyIn.Char { ch: 'y' }) { return .Redo }
+    ui.edit_key(key, mods)
+}
+
+priv fn handles(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if edit_key(key, mods) != .Pass { return true }
+    match key {
+        .Up | .Down | .PageUp | .PageDown | .Escape => true
+        .Space | .Enter | .Tab => !mods.cmd && !mods.ctrl && !mods.opt && !(key == .Tab && mods.shift)
+        _ => false
+    }
+}
+
+priv fn press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods, host: u64) needs { ui.WindowHost } {
+    let chosen = selection(b)
+    let span = chosen.span()
+    if key == .Escape {
+        if !b.marked.is_empty() { b.marked = "" } else { choose(mut b, chosen.head.byte(), chosen.head.byte()) }
+        return
+    }
+    if !b.marked.is_empty() { return }
+    if mods.cmd && (key == .Up || key == .Down || key == .Home || key == .End) {
+        let to = if key == .Up || key == .Home { 0u64 } else { b.doc.text().len() }
+        choose(mut b, if mods.shift { chosen.anchor.byte() } else { to }, to)
+        return
+    }
+    match edit_key(key, mods) {
+        .Undo => undo(mut b)
+        .Redo => redo(mut b)
+        .SelectAll => {
+            let end = b.doc.text().len()
+            choose(mut b, 0, end)
+        }
+        .Copy | .Cut => {
+            if chosen.is_caret() { return }
+            let text = b.doc.text().slice(span)
+            if host == 0 { b.clipboard = move text }
+            else if !ui.engine.host_clipboard_write(host, text) { return }
+            if edit_key(key, mods) == .Cut { insert(mut b, "") }
+        }
+        .Paste => {
+            let text = if host == 0 { b.clipboard.clone() } else { ui.engine.host_clipboard_read(host) ?? "" }
+            if !text.is_empty() {
+                b.doc.finish_undo_step()
+                insert(mut b, text)
+                b.doc.finish_undo_step()
+            }
+        }
+        .Move { unit, right, extend } => {
+            let to = if !extend && !chosen.is_caret() && unit == .Grapheme {
+                if right { span.end().byte() } else { span.start().byte() }
+            } else {
+                horizontal(b.doc.text(), chosen.head, right, unit)
+            }
+            choose(mut b, if extend { chosen.anchor.byte() } else { to }, to)
+        }
+        .Delete { unit, right } => {
+            if chosen.is_caret() {
+                let to = horizontal(b.doc.text(), chosen.head, right, unit)
+                let at = chosen.head.byte()
+                replace_range(mut b, std.num.min(at, to), std.num.max(at, to), "")
+            } else { insert(mut b, "") }
+        }
+        .Pass => match key {
+            .Enter => {
+                b.doc.finish_undo_step()
+                insert(mut b, "\n")
+                b.doc.finish_undo_step()
+            }
+            .Tab => insert(mut b, "\t")
+            .Space => insert(mut b, " ")
+            .Up | .Down | .PageUp | .PageDown => vertical(mut b, key, mods.shift)
+            _ => ()
+        }
+    }
+}
+
+/// `draw` converts point distances to editor cells before dispatch. A live window
+/// handle enables the OS clipboard; the zero-handle path is buffer-local.
+pub fn input(mut b: Buffer, e: ui.InputEvent, host: u64 = 0) needs { ui.WindowHost } {
+    if e.rect.w > 0.0 && e.rect.h > 0.0 {
+        b.cols = std.num.max<u64>(1, e.rect.w.to_u64())
+        b.rows = std.num.max<u64>(1, e.rect.h.to_u64())
+    }
+    match e.kind {
+        .Focus => b.focused = true
+        .Blur => {
+            b.focused = false
+            b.dragging = false
+            b.marked = ""
+        }
+        .Down { button: .Left, clicks } => {
+            b.focused = true
+            b.dragging = clicks == 1 && e.x >= 0.0
+            point(mut b, e.x, e.y, e.mods.shift, clicks)
+        }
+        .Move if b.dragging => point(mut b, e.x, e.y, true, 0)
+        .Up { .. } | .Cancel => b.dragging = false
+        .Wheel { dx, dy, .. } => scroll(mut b, dx, dy)
+        .Text { text } => {
+            b.marked = ""
+            if !text.is_empty() { insert(mut b, text) }
+        }
+        .Composing { text, caret } => {
+            b.marked = text.clone()
+            b.mark_caret = text.floor_char_boundary(std.num.min(caret, text.len()))
+            reveal(mut b)
+        }
+        .Key { key, .. } if handles(key, e.mods) => press(mut b, key, e.mods, host)
+        _ => ()
+    }
+}

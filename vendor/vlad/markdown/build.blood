@@ -1,0 +1,243 @@
+namespace markdown
+
+@derive(Copy) priv struct Building { priv source: view str, priv scan: view Scan, priv labels: view Map<str, u64> }
+
+priv fn build_block(building: Building, index: u64) -> Block {
+    let node = building.scan.nodes[index]
+    let content: BlockContent = match node.kind {
+        .Paragraph => .Paragraph { inlines: inlines_of(building, node.lines) },
+        .Heading { level } => .Heading { level, inlines: inlines_of(building, node.lines) },
+        .Quote => return build_quote(building, node),
+        .List { marker } => build_list(building, node, marker),
+        .Footnote { label } => .Footnote { label, blocks: build_children(building, node) },
+        .Fenced { information, .. } => fenced_content(building.source, node, information),
+        .Indented => .Code { origin: .Indented, lines: node.lines.clone() },
+        .Html { .. } => .Html { lines: node.lines.clone() },
+        .Mathematics => .Mathematics { lines: node.lines.clone() },
+        .FrontMatter => .FrontMatter { lines: node.lines.clone() },
+        .Table => build_table(building, node),
+        .Definition { label, destination, has_title } => {
+            let title: Option<Vec<Range>> = if has_title { .Some([line.range for line in node.lines]) } else { .None }
+            .Definition { label, destination, title: move title }
+        },
+        .Rule | .Root | .Item { .. } => .Rule,
+    }
+    Block { range: range_of(building.scan, index), marks: node.marks.clone(), content: move content }
+}
+
+priv fn range_of(scan: Scan, index: u64) -> Range {
+    let start = scan.nodes[index].start
+    let end = scan.nodes[index].end
+    let current = index
+    loop {
+        for mark in scan.nodes[current].marks {
+            end = std.num.max(end, mark.end)
+        }
+        end = std.num.max(end, scan.nodes[current].end)
+        let children = scan.nodes[current].children.len()
+        if children == 0 { break Range { start, end } }
+        current = scan.nodes[current].children[children - 1]
+    }
+}
+
+priv fn inlines_of(building: Building, lines: [CodeLine]) -> Vec<Inline> {
+    if lines.is_empty() { return [] }
+    let text = lines.to_vec()
+    let last = text.len() - 1
+    text[last].range.end = before_spacing(building.source, text[last].range.start, text[last].range.end)
+    let content = content_of_lines(building.source, text)
+    parse_inlines(Surroundings { source: building.source, content, labels: building.labels })
+}
+
+priv fn build_children(building: Building, node: Node) -> Vec<Block> {
+    [build_block(building, child) for child in node.children]
+}
+
+priv fn build_quote(building: Building, node: Node) -> Block {
+    let blocks: Vec<Block> = []
+    let marks = node.marks.clone()
+    let callout: Option<CalloutKind> = .None
+    for position in 0..node.children.len() {
+        let child = node.children[position]
+        if position == 0 && callout_heading(building, child) is .Some(heading) {
+            callout = .Some(heading.kind)
+            marks.push(heading.range)
+            push_paragraph_after(mut blocks, building, child, 1)
+        } else {
+            blocks.push(build_block(building, child))
+        }
+    }
+    let end = marks[marks.len() - 1].end
+    for mark in marks {
+        end = std.num.max(end, mark.end)
+    }
+    if blocks.len() > 0 { end = std.num.max(end, blocks[blocks.len() - 1].range.end) }
+    let content: BlockContent = if callout is .Some(kind) {
+        .Callout { kind, blocks: move blocks }
+    } else {
+        .Quote { blocks: move blocks }
+    }
+    Block { range: Range { start: node.start, end }, marks: move marks, content: move content }
+}
+
+@derive(Copy) priv struct CalloutHeading { priv kind: CalloutKind, priv range: Range }
+
+priv fn callout_heading(building: Building, child: u64) -> Option<CalloutHeading> {
+    let node = building.scan.nodes[child]
+    if !is_paragraph(node.kind) { return .None }
+    let range = trimmed(building.source, node.lines[0].range)
+    let .Some(kind) = callout_kind(building.source[range.start..range.end]) else { return .None }
+    .Some(CalloutHeading { kind, range })
+}
+
+priv fn callout_kind(line: str) -> Option<CalloutKind> {
+    match std.text.ascii_lower_str(line) {
+        "[!note]" => .Some(.Note),
+        "[!tip]" => .Some(.Tip),
+        "[!important]" => .Some(.Important),
+        "[!warning]" => .Some(.Warning),
+        "[!caution]" => .Some(.Caution),
+        _ => .None,
+    }
+}
+
+priv fn push_paragraph_after(mut blocks: Vec<Block>, building: Building, child: u64, skipped: u64) {
+    let node = building.scan.nodes[child]
+    let lines = node.lines.view_of()[skipped..]
+    if lines.is_empty() { return }
+    blocks.push(Block {
+        range: Range { start: lines[0].range.start, end: node.end },
+        marks: [],
+        content: .Paragraph { inlines: inlines_of(building, lines) },
+    })
+}
+
+priv fn build_list(building: Building, node: Node, marker: ListMarker) -> BlockContent {
+    let items = [build_item(building, child) for child in node.children]
+    let spacing = spacing_of(building.source, items)
+    .List { numbering: marker.numbering, spacing, items: move items }
+}
+
+priv fn spacing_of(source: str, items: [ListItem]) -> Spacing {
+    for index in 0..items.len() {
+        if index > 0 && has_blank_line(source, items[index - 1].range.end, items[index].range.start) {
+            return .Loose
+        }
+        let blocks = items[index].blocks
+        for position in 1..blocks.len() {
+            if is_definition(blocks[position - 1]) { continue }
+            if has_blank_line(source, blocks[position - 1].range.end, blocks[position].range.start) { return .Loose }
+        }
+    }
+    .Tight
+}
+
+priv fn is_definition(block: Block) -> bool {
+    block.content is .Definition { .. }
+}
+
+priv fn has_blank_line(source: [u8], from: u64, to: u64) -> bool {
+    let after_first = line_at(source, from).next
+    after_first < to && line_at(source, after_first).next <= to
+}
+
+priv fn build_item(building: Building, index: u64) -> ListItem {
+    let node = building.scan.nodes[index]
+    let task = if node.children.is_empty() { Option<Task>.None } else { task_of(building, node.children[0]) }
+    let blocks: Vec<Block> = []
+    for position in 0..node.children.len() {
+        let child = node.children[position]
+        if position == 0 && task is .Some(found) {
+            push_task_paragraph(mut blocks, building, child, found)
+        } else {
+            blocks.push(build_block(building, child))
+        }
+    }
+    ListItem { range: range_of(building.scan, index), marks: node.marks.clone(), task, blocks: move blocks }
+}
+
+priv fn task_of(building: Building, child: u64) -> Option<Task> {
+    let node = building.scan.nodes[child]
+    if !is_paragraph(node.kind) { return .None }
+    let line = node.lines[0].range
+    let box = Range { start: line.start, end: line.start + 3 }
+    if line.length() < 3 || building.source.byte(box.start) != '[' || building.source.byte(box.end - 1) != ']' {
+        return .None
+    }
+    if line.length() > 3 && !is_spacing(building.source.byte(box.end)) { return .None }
+    match building.source.byte(box.start + 1) {
+        ' ' => .Some(Task { range: box, state: .Open }),
+        'x' | 'X' => .Some(Task { range: box, state: .Done }),
+        _ => .None,
+    }
+}
+
+priv fn push_task_paragraph(mut blocks: Vec<Block>, building: Building, child: u64, task: Task) {
+    let node = building.scan.nodes[child]
+    let lines = node.lines.clone()
+    lines[0].range.start = after_spacing(building.source, task.range.end, lines[0].range.end)
+    if lines[0].range.is_empty() {
+        push_paragraph_after(mut blocks, building, child, 1)
+        return
+    }
+    blocks.push(Block {
+        range: Range { start: lines[0].range.start, end: node.end },
+        marks: [],
+        content: .Paragraph { inlines: inlines_of(building, lines) },
+    })
+}
+
+priv fn fenced_content(source: str, node: Node, information: Range) -> BlockContent {
+    let language = language_of(source, information)
+    if is_language(source, language, "mermaid") { return .Mermaid { lines: node.lines.clone() } }
+    if is_language(source, language, "math") { return .Mathematics { lines: node.lines.clone() } }
+    .Code { origin: .Fenced { language }, lines: node.lines.clone() }
+}
+
+priv fn is_language(source: str, language: Option<Range>, name: str) -> bool {
+    if language is .Some(range) { source[range.start..range.end].eq_ignore_ascii_case(name) } else { false }
+}
+
+priv fn language_of(source: str, information: Range) -> Option<Range> {
+    if information.is_empty() { return .None }
+    let end = information.start
+    while end < information.end && !is_spacing(source.byte(end)) {
+        end += 1
+    }
+    .Some(Range { start: information.start, end })
+}
+
+priv fn build_table(building: Building, node: Node) -> BlockContent {
+    let alignments: Vec<Alignment> = []
+    for cell in split_cells(building.source, node.marks[0]) {
+        alignments.push(delimiter_alignment(building.source, cell.content) ?? .Unset)
+    }
+    let header = build_row(building, node.lines[0].range)
+    let rows = [build_row(building, line.range) for line in node.lines.view_of()[1..]]
+    .Table { alignments: move alignments, header: move header, rows: move rows }
+}
+
+priv fn build_row(building: Building, line: Range) -> TableRow {
+    let range = trimmed(building.source, line)
+    let marks = [Range { start: pipe, end: pipe + 1 } for pipe in pipe_positions(building.source, range)]
+    let cells = [build_cell(building, cell.content) for cell in split_cells(building.source, range)]
+    TableRow { range, marks: move marks, cells: move cells }
+}
+
+priv fn build_cell(building: Building, range: Range) -> TableCell {
+    if range.is_empty() { return TableCell { range, marks: [], inlines: [] } }
+    let content = empty_content()
+    let marks: Vec<Range> = []
+    let start = range.start
+    for offset in range.start..range.end {
+        let is_escaped_pipe = offset + 1 < range.end && building.source.matches_at(offset, "\\|")
+        if is_escaped_pipe {
+            marks.push(Range { start: offset, end: offset + 1 })
+            if start < offset { push_segment(mut content, building.source, Range { start, end: offset }) }
+            start = offset + 1
+        }
+    }
+    push_segment(mut content, building.source, Range { start, end: range.end })
+    let inlines = parse_inlines(Surroundings { source: building.source, content, labels: building.labels })
+    TableCell { range, marks: move marks, inlines: move inlines }
+}

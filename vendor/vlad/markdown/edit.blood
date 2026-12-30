@@ -1,0 +1,147 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub struct Selection { pub anchor: u64, pub head: u64 }
+
+@derive(Eq, Show) pub struct Edit { pub replacements: Vec<Replacement>, pub selection: Selection }
+
+pub fn Selection.caret(position: u64) -> Selection {
+    Selection { anchor: position, head: position }
+}
+
+pub fn Selection.range(selection: Selection) -> Range {
+    Range {
+        start: std.num.min(selection.anchor, selection.head),
+        end: std.num.max(selection.anchor, selection.head),
+    }
+}
+
+pub fn Document.apply(mut document: Document, edit: Edit) fails { InvalidRange } {
+    let index = edit.replacements.len()
+    while index > 0 {
+        index -= 1
+        let _ = document.replace(edit.replacements[index])?
+    }
+}
+
+priv fn settled(source: str, selection: Selection) -> Selection {
+    Selection { anchor: settled_position(source, selection.anchor), head: settled_position(source, selection.head) }
+}
+
+pub fn settled_position(source: str, position: u64) -> u64 {
+    let boundary = source.floor_char_boundary(std.num.min(position, source.len()))
+    let splits_line_ending = boundary > 0 && boundary < source.len() && source.byte(boundary - 1) == '\r' && source.byte(boundary) == '\n'
+    if splits_line_ending { boundary - 1 } else { boundary }
+}
+
+priv fn selection_of(range: Range) -> Selection {
+    Selection { anchor: range.start, head: range.end }
+}
+
+priv fn unchanged(selection: Selection) -> Edit {
+    Edit { replacements: [], selection }
+}
+
+priv fn position_after(replacements: [Replacement], position: u64) -> u64 {
+    let inserted: u64 = 0
+    let removed: u64 = 0
+    for replacement in replacements {
+        if replacement.range.end > position {
+            let is_inside = replacement.range.start < position
+            return (if is_inside { replacement.range.start + replacement.text.len() } else { position }) + inserted - removed
+        }
+        inserted += replacement.text.len()
+        removed += replacement.range.length()
+    }
+    position + inserted - removed
+}
+
+priv fn position_before(replacements: [Replacement], position: u64) -> u64 {
+    let insertions_here: u64 = 0
+    for replacement in replacements {
+        if replacement.range.is_empty() && replacement.range.start == position { insertions_here += replacement.text.len() }
+    }
+    position_after(replacements, position) - insertions_here
+}
+
+priv fn removal(range: Range) -> Replacement {
+    Replacement { range, text: "" }
+}
+
+priv fn insertion_at(position: u64, text: str) -> Replacement {
+    Replacement { range: Range { start: position, end: position }, text: text.clone() }
+}
+
+priv fn selection_after(replacements: [Replacement], selection: Selection) -> Selection {
+    Selection {
+        anchor: position_after(replacements, selection.anchor),
+        head: position_after(replacements, selection.head),
+    }
+}
+
+priv struct Insertion { priv before_caret: str, priv after_caret: str }
+
+priv fn insertion_edit(source: str, replaced: Range, insertion: Insertion) -> Edit {
+    let before = with_document_line_endings(source, insertion.before_caret)
+    let caret = replaced.start + before.len()
+    before.push(with_document_line_endings(source, insertion.after_caret))
+    Edit { replacements: [Replacement { range: replaced, text: move before }], selection: Selection.caret(caret) }
+}
+
+priv fn with_document_line_endings(source: str, text: str) -> str {
+    let first = line_at(source, 0)
+    if first.next == first.end { return text.clone() }
+    let plain = text.replace("\r\n", "\n")
+    if first.next == first.end + 2 { plain.replace("\n", "\r\n") } else { plain }
+}
+
+pub fn Document.in_its_line_endings(document: Document, edit: Edit) -> Edit {
+    let source = document.source()
+    Edit {
+        replacements: [Replacement { range: replacement.range, text: with_document_line_endings(source, replacement.text) } for replacement in edit.replacements],
+        selection: Selection {
+            anchor: position_in_line_endings(source, edit.replacements, edit.selection.anchor),
+            head: position_in_line_endings(source, edit.replacements, edit.selection.head),
+        },
+    }
+}
+
+priv fn position_in_line_endings(source: str, replacements: [Replacement], position: u64) -> u64 {
+    let proposed: u64 = 0
+    let written: u64 = 0
+    let removed: u64 = 0
+    for replacement in replacements {
+        let start = replacement.range.start + proposed - removed
+        if position <= start { break }
+        if position <= start + replacement.text.len() {
+            let before = replacement.text[..position - start].clone()
+            return replacement.range.start + written - removed + with_document_line_endings(source, before).len()
+        }
+        proposed += replacement.text.len()
+        written += with_document_line_endings(source, replacement.text).len()
+        removed += replacement.range.length()
+    }
+    position + written - proposed
+}
+
+priv fn is_within_verbatim(document: Document, position: u64) -> bool {
+    verbatim_block_at(document.blocks_at(position), position).is_some()
+}
+
+priv fn verbatim_block_at(blocks: [Block], position: u64) -> Option<view Block> {
+    for index in 0..blocks.len() {
+        if !blocks[index].range.touches(position) { continue }
+        match blocks[index].content {
+            .Code { .. } | .Mermaid { .. } | .Mathematics { .. } | .Html { .. } | .FrontMatter { .. } => return .Some(blocks[index]),
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => {
+                if verbatim_block_at(inner, position) is .Some(found) { return .Some(found) }
+            },
+            .List { items, .. } => {
+                for item in items {
+                    if verbatim_block_at(item.blocks, position) is .Some(found) { return .Some(found) }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}

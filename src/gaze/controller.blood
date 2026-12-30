@@ -1,0 +1,115 @@
+namespace boobs.gaze
+
+pub struct State {
+    pub status: str = "Public"
+    pub valid: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub zone: str = ""
+    pub generation: u64 = 0
+    pub target: u64 = 0
+    pub live: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Action { Off, Replay, Start, Calibrate, Target, Finish, Pause }
+
+@derive(Copy)
+pub struct Command {
+    pub action: Action
+    pub device: u64 = 0
+    pub generation: u64 = 0
+    pub target: u64 = 0
+}
+
+// Complete snapshots allow coalescing without losing status or calibration progress.
+pub struct Event {
+    priv state: State
+    priv expires_ns: u64
+}
+
+@derive(Copy)
+priv enum GazeSource { Off, Replay, Local }
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv fn clear_point(mut s: State, reason: str) {
+    s.valid = false
+    s.x = 0.0
+    s.y = 0.0
+    s.zone = reason.clone()
+}
+
+/// Call on the UI thread after setting generation to the latest requested generation.
+pub fn apply(mut s: State, e: Event) {
+    if e.state.generation < s.generation { return }
+    s = e.state.clone()
+    if s.valid && std.perf.now_ns() >= e.expires_ns { clear_point(mut s, "Lost") }
+}
+
+// There is only one producer. Replace the pending snapshot rather than waiting
+// on the renderer (in particular, it may already have stopped draining).
+priv fn publish(output: std.sync.Channel<Event>, state: State, t_ms: u64 = 0) needs { std.sys.Clock } {
+    let now = wall_ms()
+    let age = if now > t_ms { now - t_ms } else { 0 }
+    let expires_ns = std.perf.now_ns() + (500 - std.num.min(age, 500)) * 1_000_000
+    let _ = output.try_recv()
+    let _ = output.try_send(Event { state: state.clone(), expires_ns })
+}
+
+priv fn replay(input: std.sync.Channel<Command>, output: std.sync.Channel<Event>, generation: u64) -> Option<Command> needs { std.sys.Clock } {
+    let stream = Stream { state: State { status: "Replay", generation }, tracking: true }
+    loop {
+        let now = wall_ms()
+        let line = synthetic(stream.seq + 1, generation, now)
+        if accept(mut stream, line, now) ?? false {
+            publish(output, stream.state, stream.t_ms)
+        }
+        match input.recv_timeout(100_000_000) {
+            .Ok(c) => {
+                if c.generation >= generation && !(c.action is .Target | .Finish) {
+                    return .Some(c)
+                }
+            },
+            .Err(.Closed) => return .None,
+            .Err(.Timeout) => {},
+        }
+    }
+}
+
+/// Long-lived task; the caller closes the input before joining and owns both handles.
+pub fn worker(input: std.sync.Channel<Command>, output: std.sync.Channel<Event>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let generation: u64 = 0
+    let next: Option<Command> = .None
+    while !input.is_closed() {
+        let c = next ?? (input.recv() ?? return)
+        next = .None
+        if input.is_closed() || c.generation < generation { continue }
+        if c.generation == generation && c.action is .Start | .Replay { continue }
+        generation = c.generation
+        let source: GazeSource = match c.action {
+            .Replay => .Replay,
+            .Start => .Local,
+            .Target | .Finish => continue,
+            .Pause | .Calibrate | .Off => .Off,
+        }
+        match source {
+            .Off => {
+                let state = State { generation }
+                if c.action is .Pause { state.status = "Paused" }
+                if c.action is .Calibrate { state.status = "Start camera first" }
+                publish(output, state)
+            },
+            .Replay => {
+                next = replay(input, output, generation)
+                if next.is_none() { return }
+            },
+            .Local => {
+                next = local(input, output, c, mut generation)
+            },
+        }
+    }
+}

@@ -1,0 +1,156 @@
+namespace opencode
+
+priv struct Tool {
+    priv name: str
+    priv part: u64
+}
+
+// The protocol identifies tools by call id, never by a text ordinal. Keep
+// their temporary card slots out of the server's nonnegative JS integer range.
+priv fn tool_event(mut tools: Map<str, Tool>, tag: str, data: std.json.Cursor, mut e: Event)
+    -> bool fails { std.json.Bad } {
+    e.request_id = data.field("id")?.as_str()?
+    let key = "${e.session.value}:${e.message_id}:${e.request_id}"
+    if tag == "session.tool.input.started" || !tools.contains(key) {
+        if tools.len() >= 1024 { tools.clear() }
+        let name = data.str_or("name", "Tool")?
+        tools.insert(key.clone(), Tool { name, part: std.u64.MAX - e.seq })
+    }
+    if tag == "session.tool.input.started" { return false }
+    let .Some(tool) = tools.lookup(key) else { return false }
+    e.part = tool.part
+    e.role = "tool"
+    let state = match e.kind {
+        .ToolSuccess => "finished"
+        .ToolFailed => "failed"
+        _ => "running"
+    }
+    e.text = "${tool.name} · $state"
+    if e.kind is .ToolSuccess | .ToolFailed { let _ = tools.remove(key) }
+    true
+}
+
+priv fn decode_live(generation: u64, root: std.json.Cursor, mut tools: Map<str, Tool>)
+    -> Option<Event> fails { std.json.Bad } {
+    let tag = root.field("type")?.as_str()?
+    let kind: Kind = match tag {
+        "server.connected" => .Connected
+        "session.execution.started" => .Started
+        "session.execution.succeeded" => .Succeeded
+        "session.execution.failed" => .Failed
+        "session.execution.interrupted" => .Interrupted
+        "session.step.failed" => .StepAborted
+        "session.text.delta" => .Delta
+        "session.tool.input.started" | "session.tool.called" | "session.tool.progress" => .ToolCalled
+        "session.tool.success" => .ToolSuccess
+        "session.tool.failed" => .ToolFailed
+        "session.usage.updated" => .Usage
+        "permission.asked" => .Permission
+        "form.created" => .Form
+        _ => return .None
+    }
+    let data = root.field("data")?
+    let e = Event { generation, kind, event_id: root.field("id")?.as_str()? }
+    if kind is .Connected { return .Some(e) }
+    if root.opt_field("durable")? is .Some(meta) { e.seq = meta.field("seq")?.as_u64()? }
+    if kind is .Form {
+        pending(mut e, data.field("form")?)?
+        return .Some(e)
+    }
+    e.session.value = data.field("sessionID")?.as_str()?
+    e.message_id = data.str_or("assistantMessageID", "")?
+    match kind {
+        .Delta => {
+            e.part = data.field("ordinal")?.as_u64()?
+            e.text = data.field("delta")?.as_str()?
+            e.role = "assistant"
+        }
+        .Usage => {
+            let tokens = data.field("tokens")?
+            let input = tokens.field("input")?.as_u64()?
+            let output = tokens.field("output")?.as_u64()?
+            e.text = "$input in · $output out"
+        }
+        .StepAborted => {
+            let reason = data.field("error")?.field("type")?.as_str()?
+            if !std.text.ascii_lower_str(reason).contains("abort") { return .None }
+        }
+        .ToolCalled | .ToolSuccess | .ToolFailed => {
+            if !tool_event(mut tools, tag, data, mut e)? { return .None }
+        }
+        .Permission => pending(mut e, data)?
+        .Failed => e.text = "OpenCode execution failed."
+        _ => {}
+    }
+    .Some(e)
+}
+
+priv fn read_feed(c: Connection, input: std.sync.Channel<Connection>, output: std.sync.Channel<Event>)
+    -> Option<Connection> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let req = prepare(c, Call { path: "/api/event" }, true)?
+    let lost = Fault { text: "OpenCode event stream disconnected." }
+    provide { Loopback, http.TlsNone } {
+        let feed = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })
+            ?? fail lost
+        defer http.HttpStream.close(move feed)
+        if feed.status() != 200 { fail http_error(feed.status().to_u64()) }
+        let media = feed.header("Content-Type") ?? ""
+        if std.text.ascii_lower_str(media.split(";")[0].trim()) != "text/event-stream" { fail malformed() }
+        let parser = http.SseParser.new()
+        let tools = Map.new<str, Tool>()
+        let seen = std.sys.Clock.now()
+        let connected = false
+        loop {
+            match input.try_recv() {
+                .Ok(next) => return .Some(next.clone())
+                .Err(.Closed) => return .None
+                .Err(.Empty) => {}
+            }
+            if output.is_closed() { return .None }
+            // Idle timeouts are resumable. Recheck input even when an idle
+            // server is only sending heartbeat comments every 15 seconds.
+            let chunk = feed.next_chunk() catch {
+                http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. } => {
+                    if std.sys.Clock.now() - seen >= 45_000_000_000 { fail lost }
+                    continue
+                }
+                _ => fail lost
+            }
+            let .Some(bytes) = chunk else { fail lost }
+            seen = std.sys.Clock.now()
+            let at: u64 = 0
+            while at < bytes.len() {
+                let .Some(frame) = parser.step(bytes, mut at) ?? fail malformed() else { break }
+                let root = document(frame.data)?
+                let .Some(event) = decode_live(c.generation, root, mut tools) ?? fail malformed() else { continue }
+                if !connected && event.kind != .Connected { fail malformed() }
+                connected = true
+                if output.send(move event).is_err() { return .None }
+            }
+        }
+    }
+}
+
+/// One live reader. A new target replaces an existing stream. After a drop,
+/// emit Disconnected and wait for the owner to request the next connection.
+pub fn stream(input: std.sync.Channel<Connection>, output: std.sync.Channel<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let target = input.recv() ?? return
+    loop {
+        if target.base.is_empty() {
+            target = input.recv() ?? return
+            continue
+        }
+        let next = read_feed(target, input, output) catch {
+            err => {
+                let event = Event {
+                    generation: target.generation, kind: .Disconnected, text: err.text.clone(), status: err.status
+                }
+                if output.send(move event).is_err() { return }
+                .Some(input.recv() ?? return)
+            }
+        }
+        let .Some(value) = next else { return }
+        target = value
+    }
+}

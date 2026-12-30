@@ -1,0 +1,118 @@
+namespace documents
+
+priv const FAMILY: str = "👨‍👩‍👧‍👦"
+
+priv fn long_text(lines: u64) -> str {
+    let content = ""
+    for line in 0..lines { content.push("linha ${line} — ação\n") }
+    content
+}
+
+test "text gives back exactly what it was given" {
+    let content = long_text(5000)
+    assert Text.new(content).to_str() == content
+}
+
+test "a position is refused beyond the end of the text" {
+    let text = Text.new("abc")
+    assert (try text.position(4)).err() == .Some(InvalidPosition.BeyondEnd { offset: 4, length: 3 })
+}
+
+test "a position is refused inside a character" {
+    let text = Text.new("ação")
+    assert (try text.position(2)).err() == .Some(InvalidPosition.InsideCharacter { offset: 2 })
+}
+
+test "a span is refused when it ends before it starts" {
+    let text = Text.new("abc")
+    assert (try text.span(2, 1)).err() == .Some(InvalidPosition.Reversed { start: 2, end: 1 })
+}
+
+test "a slice holds the text between two positions" {
+    let text = Text.new("uma ação boa")
+    assert text.slice(text.span(4, 10)?) == "ação"
+}
+
+test "a line is found from a position anywhere in a long text" {
+    let text = Text.new(long_text(5000))
+    let span = text.line_span(4321) ?? text.span(0, 0)?
+    assert text.slice(span) == "linha 4321 — ação"
+    assert text.line_of(span.start()) == 4321
+    assert text.line_of(span.end()) == 4321
+}
+
+test "a line leaves out its line ending, whichever it is" {
+    let text = Text.new("um\r\ndois\ntrês")
+    let lines = [text.slice(text.line_span(line) ?? text.span(0, 0)?) for line in 0..text.line_count()]
+    assert lines == ["um", "dois", "três"]
+}
+
+test "text that ends with a line break has an empty last line" {
+    let text = Text.new("um\n")
+    assert text.line_count() == 2
+    assert text.line_span(1) == .Some(text.span(3, 3)?)
+    assert text.line_span(2) == .None
+}
+
+test "an empty text has one empty line" {
+    let text = Text.new("")
+    assert text.line_count() == 1
+    assert text.line_span(0) == .Some(text.span(0, 0)?)
+    assert text.line_of(text.start()) == 0
+}
+
+test "a column counts the characters a person sees" {
+    let text = Text.new("um\nx${FAMILY}é fim")
+    let position = text.position(3 + 1 + FAMILY.len() + 2)?
+    assert text.line_column(position) == LineColumn { line: 1, column: 3 }
+    assert text.nearest_position(LineColumn { line: 1, column: 3 }) == position
+}
+
+test "a column past the end of a line lands on the end of that line" {
+    let text = Text.new("um\ndois\r\ntrês")
+    assert text.nearest_position(LineColumn { line: 1, column: 99 }) == text.position(7)?
+    assert text.nearest_position(LineColumn { line: 99, column: 0 }) == text.position(9)?
+}
+
+test "moving by one character crosses a whole joined emoji" {
+    let text = Text.new("a${FAMILY}b")
+    let before = text.position(1)?
+    let after = text.position(1 + FAMILY.len())?
+    assert text.next_grapheme(before) == .Some(after)
+    assert text.previous_grapheme(after) == .Some(before)
+}
+
+test "moving by one character crosses a windows line ending in one step" {
+    let text = Text.new("a\r\nb")
+    assert text.next_grapheme(text.position(1)?) == .Some(text.position(3)?)
+    assert text.previous_grapheme(text.position(3)?) == .Some(text.position(1)?)
+}
+
+test "moving stops at both ends of the text" {
+    let text = Text.new("a")
+    assert text.next_grapheme(text.end()) == .None
+    assert text.previous_grapheme(text.start()) == .None
+}
+
+test "moving back through a long run of flags never splits one" {
+    let flag = "🇧🇷"
+    let text = Text.new("x${std.text.repeat(flag, 101)}")
+    let position = text.end()
+    for remaining in 1..=101 {
+        position = text.previous_grapheme(position) ?? text.start()
+        assert position.byte() == 1 + (101 - remaining) * flag.len()
+    }
+}
+
+test "half a flag at the end of a long run of flags is a character of its own" {
+    let half = "🇧"
+    let text = Text.new("x${std.text.repeat(half, 41)}")
+    assert text.previous_grapheme(text.end()) == .Some(text.position(1 + 40 * half.len())?)
+}
+
+test "a character longer than the first look around is still crossed whole" {
+    let letter = "e${std.text.repeat("\u{301}", 200)}"
+    let text = Text.new("a${letter}b")
+    assert text.next_grapheme(text.position(1)?) == .Some(text.position(1 + letter.len())?)
+    assert text.previous_grapheme(text.position(1 + letter.len())?) == .Some(text.position(1)?)
+}

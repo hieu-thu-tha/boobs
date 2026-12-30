@@ -1,0 +1,45 @@
+namespace documents
+
+priv const FIRST_WINDOW: u64 = 64
+
+pub fn Text.next_grapheme(text: Text, position: Position) -> Option<Position> {
+    let start = position.byte()
+    if start == text.len() { return .None }
+    let window = FIRST_WINDOW
+    while true {
+        let end = character_start_at(text, std.num.min(start + window, text.len()))
+        let following = bytes_between(text, start, end)
+        let length = std.text.next_grapheme_bytes(following.view_of(), 0)
+        if end == text.len() || length < following.len() {
+            return .Some(Position { offset: start + length })
+        }
+        window *= 2
+    }
+    .None
+}
+
+pub fn Text.previous_grapheme(text: Text, position: Position) -> Option<Position> {
+    let end = position.byte()
+    if end == 0 { return .None }
+    let window = FIRST_WINDOW
+    while true {
+        let start = if window < end { character_start_at(text, end - window) } else { 0u64 }
+        let preceding = bytes_between(text, start, end)
+        let inside = std.text.prev_grapheme_bytes(preceding.view_of(), preceding.len())
+        if start == 0 || has_certain_boundary(preceding.view_range(0, inside)) {
+            return .Some(Position { offset: start + inside })
+        }
+        window *= 2
+    }
+    .None
+}
+
+priv fn has_certain_boundary(bytes: [u8]) -> bool {
+    bytes.any { byte => byte < 128 }
+}
+
+priv fn character_start_at(text: Text, byte: u64) -> u64 {
+    let start = byte
+    while !is_character_boundary(text, start) { start -= 1 }
+    start
+}

@@ -1,0 +1,137 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub enum Nesting { Deeper, Shallower }
+
+pub fn change_nesting(document: Document, requested: Selection, nesting: Nesting) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = selection.range()
+    if is_within_verbatim(document, range.start) { return .None }
+    let draft = draft_of(source, enclosing_blocks_range(document, range))
+    let first = item_line_at(draft.lines, draft_index(draft, range.start)) ?? return .None
+    let last = draft_index(draft, range.end)
+    let index = first
+    while index <= last {
+        let end = item_lines_end(draft.lines, index)
+        if line_prefix(draft.lines[index]).marker.is_some() {
+            match nesting {
+                .Deeper => nest_item(mut draft.lines, index, end),
+                .Shallower => unnest_item(mut draft.lines, index, end),
+            }
+            index = end
+        } else {
+            index += 1
+        }
+    }
+    .Some(draft_edit(source, draft, selection))
+}
+
+priv fn enclosing_blocks_range(document: Document, range: Range) -> Range {
+    let enclosing = range
+    for block in document.blocks_touching(range) {
+        enclosing.start = std.num.min(enclosing.start, block.range.start)
+        enclosing.end = std.num.max(enclosing.end, block.range.end)
+    }
+    enclosing
+}
+
+priv fn item_line_at(lines: [str], from: u64) -> Option<u64> {
+    let prefix = line_prefix(lines[from])
+    if prefix.marker.is_some() { return .Some(from) }
+    let columns = columns_before_content(prefix)
+    let index = from
+    while index > 0 && columns > 0 {
+        index -= 1
+        let candidate = line_prefix(lines[index])
+        if quote_depth(candidate) != quote_depth(prefix) { return .None }
+        if candidate.marker.is_some() && columns_before_content(candidate) < columns { return .Some(index) }
+    }
+    .None
+}
+
+priv fn item_lines_end(lines: [str], index: u64) -> u64 {
+    let item = line_prefix(lines[index])
+    let columns = columns_before_content(item)
+    let end = index + 1
+    for below in index + 1..lines.len() {
+        let candidate = line_prefix(lines[below])
+        if quote_depth(candidate) != quote_depth(item) { return end }
+        if is_blank_text(candidate.rest) && candidate.marker.is_none() { continue }
+        if columns_before_content(candidate) <= columns { return end }
+        end = below + 1
+    }
+    end
+}
+
+priv fn previous_item(lines: [str], index: u64, columns: u64) -> Option<u64> {
+    let item = line_prefix(lines[index])
+    let above = index
+    while above > 0 {
+        above -= 1
+        let candidate = line_prefix(lines[above])
+        if quote_depth(candidate) != quote_depth(item) { return .None }
+        if candidate.marker.is_some() && columns_before_content(candidate) <= columns { return .Some(above) }
+    }
+    .None
+}
+
+priv fn nest_item(mut lines: Vec<str>, index: u64, end: u64) {
+    let columns = columns_before_content(line_prefix(lines[index]))
+    let sibling = previous_item(lines, index, columns) ?? return
+    let parent = line_prefix(lines[sibling])
+    if columns_before_content(parent) < columns { return }
+    let .Some(marker) = parent.marker else { return }
+    let deeper = columns + content_width(marker)
+    move_lines(mut lines, Range { start: index, end }, columns, deeper)
+    let previous = previous_item(lines, index, deeper)
+    let number = if previous is .Some(above) && above != sibling { number_after(lines[above]) } else { 1 }
+    set_number(mut lines, index, number)
+    renumber_after(mut lines, index)
+    renumber_after(mut lines, sibling)
+}
+
+priv fn unnest_item(mut lines: Vec<str>, index: u64, end: u64) {
+    let columns = columns_before_content(line_prefix(lines[index]))
+    if columns == 0 { return }
+    let parent = previous_item(lines, index, columns - 1)
+    let shallower = if parent is .Some(above) { columns_before_content(line_prefix(lines[above])) } else { 0 }
+    let has_own_items = end > index + 1
+    move_lines(mut lines, Range { start: index, end }, columns, shallower)
+    if parent is .Some(above) { set_number(mut lines, index, number_after(lines[above])) }
+    if !has_own_items && end < lines.len() && is_item_at(lines[end], columns) {
+        set_number(mut lines, end, 1)
+        renumber_after(mut lines, end)
+    }
+    renumber_after(mut lines, index)
+}
+
+priv fn is_item_at(line: str, columns: u64) -> bool {
+    let prefix = line_prefix(line)
+    prefix.marker.is_some() && columns_before_content(prefix) == columns
+}
+
+priv fn number_after(line: str) -> u64 {
+    let .Some(marker) = line_prefix(line).marker else { return 1 }
+    if number_of(marker) is .Some(number) { number + 1 } else { 1 }
+}
+
+priv fn set_number(mut lines: Vec<str>, index: u64, number: u64) {
+    let prefix = line_prefix(lines[index])
+    let .Some(marker) = prefix.marker else { return }
+    if number_of(marker).is_some() { lines[index] = with_number(lines[index], prefix, number) }
+}
+
+priv fn move_lines(mut lines: Vec<str>, moved: Range, from: u64, to: u64) {
+    for index in moved.start..moved.end {
+        if is_blank_text(lines[index]) { continue }
+        lines[index] = with_indentation_moved(lines[index], from, to)
+    }
+}
+
+priv fn with_indentation_moved(line: str, from: u64, to: u64) -> str {
+    let quote = quote_length(line)
+    let content = after_spacing(line, quote, line.len())
+    let columns = indentation_columns(line[quote..content])
+    let moved = if columns + to > from { columns + to - from } else { 0 }
+    "${line[..quote]}${std.text.repeat(" ", moved)}${line[content..]}"
+}

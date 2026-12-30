@@ -1,0 +1,175 @@
+namespace boobs.editor
+
+priv fn event(move kind: ui.InputKind, mods: ui.Mods = ui.Mods {}, x: f32 = 0.0, y: f32 = 0.0) -> ui.InputEvent {
+    ui.InputEvent { kind: move kind, mods, x, y, rect: ui.Rect.new(0.0, 0.0, 8.0, 3.0), time_ns: 1 }
+}
+
+priv fn key(mut b: Buffer, code: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { ui.WindowHost } {
+    input(mut b, event(.Key { key: code, repeat: false }, mods))
+}
+
+priv fn commit(mut b: Buffer, text: str) needs { ui.WindowHost } {
+    input(mut b, event(.Text { text: text.clone() }))
+}
+
+test "editor keeps BOM and untouched mixed endings when typing, deleting and undoing" { provide { ui.WindowHost } {
+    let raw = "\u{FEFF}a\r\nb\nc"
+    let b = open_file("mixed", raw)
+    assert !dirty(b) && contents(b) == raw
+    key(mut b, .End)
+    key(mut b, .Enter)
+    commit(mut b, "xx\nyy")
+    assert contents(b) == "\u{FEFF}a\r\nxx\r\nyy\r\nb\nc"
+    undo(mut b)
+    undo(mut b)
+    assert !dirty(b) && contents(b) == raw
+    key(mut b, .Delete)
+    assert contents(b) == "\u{FEFF}ab\nc"
+    undo(mut b)
+    assert !dirty(b)
+    redo(mut b)
+    assert contents(b) == "\u{FEFF}ab\nc"
+} }
+
+test "editor save acknowledgment cannot discard edits or undo made during the write" { provide { ui.WindowHost } {
+    let b = open_file("scratch", "")
+    commit(mut b, "before")
+    let sent = contents(b)
+    commit(mut b, "later")
+    saved(mut b, sent)
+    assert b.original == "before" && contents(b) == "beforelater" && dirty(b)
+    undo(mut b)
+    assert !dirty(b)
+    redo(mut b)
+    let second = contents(b)
+    undo(mut b)
+    saved(mut b, second)
+    assert dirty(b) && contents(b) == "before"
+    redo(mut b)
+    assert !dirty(b)
+
+    let other = open_file("other", "")
+    commit(mut other, "pending")
+    undo(mut other)
+    saved(mut other, "pending")
+    assert dirty(other) && contents(other) == ""
+    assert disk_changed(mut other, "external")
+    assert contents(other) == ""
+} }
+
+test "editor detects a disk conflict, preserves the draft, and reloads clean changes with history" {
+    let b = open_file("test", "old\n")
+    assert !disk_changed(mut b, "new\n")
+    assert !dirty(b) && contents(b) == "new\n"
+    undo(mut b)
+    assert dirty(b) && contents(b) == "old\n"
+    assert disk_changed(mut b, "agent\n")
+    assert contents(b) == "old\n" && b.original == "new\n"
+    assert disk_changed(mut b, "agent\n")
+    assert !disk_changed(mut b, "new\n")
+    assert disk_changed(mut b, "agent\n")
+    assert dirty(b) && contents(b) == "old\n"
+    saved(mut b, "old\n")
+    assert !dirty(b) && b.original == "old\n"
+}
+
+test "editor IME preedit is temporary and replaces the selection in one commit" { provide { ui.WindowHost } {
+    let b = open_file("compose", "test!")
+    find(mut b, "test")
+    input(mut b, event(.Composing { text: "Việt", caret: 3 }))
+    key(mut b, .Enter)
+    assert !dirty(b) && contents(b) == "test!"
+    commit(mut b, "Việt Nam")
+    assert contents(b) == "Việt Nam!"
+    undo(mut b)
+    assert !dirty(b) && !selection(b).is_caret()
+    input(mut b, event(.Composing { text: "x", caret: 1 }))
+    input(mut b, event(.Blur))
+    assert b.marked.is_empty() && !dirty(b)
+} }
+
+test "editor moves and deletes grapheme clusters and restores a vertical column across short lines" { provide { ui.WindowHost } {
+    let b = open_file("unicode", "\tA👩‍💻e\u{301}\nx\n12345678")
+    key(mut b, .End)
+    key(mut b, .Backspace)
+    assert contents(b) == "\tA👩‍💻\nx\n12345678"
+    key(mut b, .Backspace)
+    assert contents(b) == "\tA\nx\n12345678"
+    key(mut b, .Down)
+    key(mut b, .Down)
+    commit(mut b, "*")
+    assert contents(b) == "\tA\nx\n12345*678"
+} }
+
+test "editor wrapped find, shift navigation and local copy cut paste target the right range" { provide { ui.WindowHost } {
+    let b = open_file("words", "foo bar foo")
+    let cmd = ui.Mods { cmd: true }
+    find(mut b, "foo")
+    find(mut b, "foo")
+    assert selection(b).head.byte() == 11
+    find(mut b, "foo")
+    assert selection(b).head.byte() == 3
+    key(mut b, .Char { ch: 'c' }, cmd)
+    key(mut b, .Right)
+    key(mut b, .Right, ui.Mods { shift: true })
+    key(mut b, .Char { ch: 'v' }, cmd)
+    assert contents(b) == "foofoobar foo"
+    key(mut b, .Char { ch: 'a' }, cmd)
+    key(mut b, .Char { ch: 'x' }, cmd)
+    assert contents(b).is_empty()
+    key(mut b, .Char { ch: 'z' }, cmd)
+    assert contents(b) == "foofoobar foo"
+    key(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert contents(b).is_empty()
+} }
+
+test "editor wheel, drag and double click use the scrolled viewport" { provide { ui.WindowHost } {
+    let b = open_file("many", "zero\none\ntwo\nthree\nfour\nfive")
+    input(mut b, event(.Wheel { dx: 0.0, dy: 2.0, precise: true }))
+    input(mut b, event(.Down { button: .Left, clicks: 1 }, ui.Mods {}, 1.0, 0.0))
+    input(mut b, event(.Move, ui.Mods {}, 2.0, 1.0))
+    input(mut b, event(.Up { button: .Left }))
+    assert b.doc.text().slice(selection(b).span()) == "wo\nth"
+    input(mut b, event(.Down { button: .Left, clicks: 2 }, ui.Mods {}, 2.0, 1.0))
+    commit(mut b, "III")
+    assert contents(b) == "zero\none\ntwo\nIII\nfour\nfive"
+    key(mut b, .End, ui.Mods { cmd: true })
+    assert b.top == 3.0
+} }
+
+priv enum TestMsg { Edit(ui.InputEvent), Save }
+priv struct Fixture { priv buffer: Buffer, priv saves: u64 = 0 }
+
+priv fn test_draw(s: Fixture, mut v: ui.View<TestMsg>) {
+    v.col("parent", ui.Box.fill()) { mut v =>
+        draw(s.buffer, mut v, 14.0) { move e => .Edit(move e) }
+    }
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+}
+
+priv fn test_on(mut s: Fixture, move msg: TestMsg, move cmds: ui.Cmds<TestMsg>) -> ui.Cmds<TestMsg> needs { ui.WindowHost } {
+    match move msg {
+        .Edit(e) => input(mut s.buffer, e)
+        .Save => s.saves += 1
+    }
+    cmds
+}
+
+test "editor headless scene focuses, types, repaints at narrow width and passes Cmd S to the app" { provide { ui.WindowHost } {
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<TestMsg>(128, 720.0, 320.0)
+    let state = Fixture { buffer: open_file("sample", "a\nb\n") }
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, test_draw)
+    scene.input_with(mut state, .Down { x: 100.0, y: 16.0 }, test_draw, test_on)
+    scene.input_with(mut state, .Up { x: 100.0, y: 16.0 }, test_draw, test_on)
+    assert state.buffer.focused
+    scene.input_with(mut state, .Preedit { text: "vi", cursor_end: 2 }, test_draw, test_on)
+    assert state.buffer.marked == "vi"
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, test_draw)
+    scene.input_with(mut state, .Commit { text: "ệ", composed: true }, test_draw, test_on)
+    scene.input_with(mut state, .Key { key: .Enter }, test_draw, test_on)
+    scene.input_with(mut state, .Resize { width: 180.0, height: 92.0 }, test_draw, test_on)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, test_draw)
+    scene.input_with(mut state, .Key { key: .Char { ch: 's' }, mods: ui.Mods { cmd: true } }, test_draw, test_on)
+    assert state.saves == 1 && contents(state.buffer) == "aệ\n\nb\n"
+} }

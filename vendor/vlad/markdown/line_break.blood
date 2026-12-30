@@ -1,0 +1,153 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub enum LineBreak { Paragraph, Line, Continuation }
+
+priv struct CaretLine {
+    priv line: Line
+    priv replaced: Range
+    priv before: str
+    priv after: str
+    priv prefix: LinePrefix
+}
+
+pub fn break_line(document: Document, requested: Selection, style: LineBreak) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = selection.range()
+    let caret = caret_line(source, range)
+    if closing_fence_edit(document, caret) is .Some(edit) { return .Some(edit) }
+    if is_within_verbatim(document, range.start) { return .None }
+    if style == .Continuation {
+        let continued = "\n${continuation_prefix(caret.prefix)}"
+        return .Some(insertion_edit(source, range, Insertion { before_caret: continued, after_caret: "" }))
+    }
+    if move_in_table(document, selection, .Below) is .Some(edit) { return .Some(edit) }
+    if caret.prefix.marker is .Some(marker) { return .Some(break_item(source, caret, marker)) }
+    if !caret.prefix.quote.is_empty() { return .Some(break_quote(source, caret, style)) }
+    if style == .Line { .None } else { .Some(break_paragraph(source, caret)) }
+}
+
+priv fn caret_line(source: str, range: Range) -> CaretLine {
+    let line = line_containing(source, range.start)
+    let last = line_containing(source, range.end)
+    let before = source[line.start..range.start].clone()
+    let prefix = line_prefix(before)
+    let after = source[range.end..last.end].clone()
+    CaretLine { line: Line { start: line.start, end: last.end, next: last.next }, replaced: range, before, after, prefix }
+}
+
+priv fn has_no_text(caret: CaretLine) -> bool {
+    is_blank_text(caret.prefix.rest) && is_blank_text(caret.after)
+}
+
+priv fn whole_line(caret: CaretLine) -> Range {
+    Range { start: caret.line.start, end: caret.line.end }
+}
+
+priv fn break_item(source: str, caret: CaretLine, marker: PrefixMarker) -> Edit {
+    let prefix = caret.prefix
+    if !has_no_text(caret) {
+        let item = "${prefix.quote}${prefix.indentation}${next_marker(marker)}"
+        return numbered_insertion(source, caret, caret.replaced, "\n", item)
+    }
+    if !prefix.indentation.is_empty() {
+        return numbered_insertion(source, caret, whole_line(caret), "", item_one_level_out(source, caret, marker))
+    }
+    let quote = std.text.trim_end(prefix.quote).clone()
+    insertion_edit(source, whole_line(caret), Insertion { before_caret: "${quote}\n${prefix.quote}", after_caret: "" })
+}
+
+priv fn item_one_level_out(source: str, caret: CaretLine, marker: PrefixMarker) -> str {
+    let columns = columns_before_content(caret.prefix)
+    let position = caret.line.start
+    while position > 0 {
+        let above = line_containing(source, position - 1)
+        let candidate = line_prefix(source[above.start..above.end])
+        if quote_depth(candidate) != quote_depth(caret.prefix) { break }
+        if candidate.marker is .Some(parent) && columns_before_content(candidate) < columns {
+            return "${candidate.quote}${candidate.indentation}${next_marker(parent)}"
+        }
+        position = above.start
+    }
+    "${caret.prefix.quote}${next_marker(marker)}"
+}
+
+priv fn numbered_insertion(source: str, caret: CaretLine, replaced: Range, lead: str, item: str) -> Edit {
+    let edit = insertion_edit(source, replaced, Insertion { before_caret: "${lead}${item}", after_caret: "" })
+    if caret.line.next == caret.line.end { return edit }
+    let below = draft_of(source, Range { start: caret.line.next, end: source.len() })
+    let lines: Vec<str> = ["${item}${caret.after}"]
+    lines.append_move(below.lines.clone())
+    renumber_after(mut lines, 0)
+    below.lines = lines[1..].to_vec()
+    let Edit { replacements, .. } = draft_edit(source, below, Selection.caret(source.len()))
+    edit.replacements.append_move(move replacements)
+    edit
+}
+
+priv fn break_quote(source: str, caret: CaretLine, style: LineBreak) -> Edit {
+    let quote = caret.prefix.quote
+    if has_no_text(caret) {
+        let outer = outer_quote(quote)
+        let inner = if outer.is_empty() { "" } else { "${outer} " }
+        return insertion_edit(source, whole_line(caret), Insertion { before_caret: "${outer}\n${inner}", after_caret: "" })
+    }
+    let separator = if style == .Paragraph { "\n${std.text.trim_end(quote)}" } else { "" }
+    insertion_edit(source, caret.replaced, Insertion { before_caret: "${separator}\n${quote}", after_caret: "" })
+}
+
+priv fn break_paragraph(source: str, caret: CaretLine) -> Edit {
+    if has_no_text(caret) || caret.before.is_empty() {
+        return insertion_edit(source, caret.replaced, Insertion { before_caret: "\n", after_caret: "" })
+    }
+    if is_heading_marker(caret.before) {
+        let lifted = Range { start: caret.line.start, end: caret.replaced.end }
+        return insertion_edit(source, lifted, Insertion { before_caret: "\n${caret.before}", after_caret: "" })
+    }
+    let joins_next_line = caret.after.is_empty() && caret.line.next > caret.line.end
+    let end = if joins_next_line { caret.line.next } else { caret.replaced.end }
+    let replaced = Range { start: caret.replaced.start, end }
+    insertion_edit(source, replaced, Insertion { before_caret: "\n\n", after_caret: "" })
+}
+
+priv fn is_heading_marker(text: str) -> bool {
+    let start = past_indentation(text, cursor_at(line_at(text, 0)))
+    let .Some(heading) = atx_heading(text, start) else { return false }
+    heading.content.is_empty() && heading.closing.is_none() && start.offset < CODE_INDENTATION && is_spacing(text.byte(text.len() - 1))
+}
+
+priv fn closing_fence_edit(document: Document, caret: CaretLine) -> Option<Edit> {
+    if !is_blank_text(caret.after) { return .None }
+    let source = document.source()
+    let near = document.blocks_at(caret.replaced.start)
+    let .Some(block) = verbatim_block_at(near, caret.replaced.start) else { return .None }
+    if block.marks.is_empty() || block.marks[0].start < caret.line.start || block.marks[0].end > caret.line.end { return .None }
+    let .Some(fence) = fence_at(source, block.marks[0].start) else { return .None }
+    if has_closing_fence_below(source, caret.line, fence) { return .None }
+    let prefix = continuation_prefix(line_prefix(source[caret.line.start..block.marks[0].start]))
+    let insertion = Insertion { before_caret: "\n${prefix}", after_caret: "\n${prefix}${fence}" }
+    .Some(insertion_edit(source, caret.replaced, insertion))
+}
+
+priv fn fence_at(source: str, start: u64) -> Option<str> {
+    let character = source.byte(start)
+    if character != '`' && character != '~' && character != '$' { return .None }
+    .Some(source[start..run_end(source, start, source.len(), character)].clone())
+}
+
+priv fn has_closing_fence_below(source: str, opening: Line, fence: str) -> bool {
+    let line = line_at(source, opening.next)
+    let shortest = fence[..std.num.min(fence.len(), 3)].clone()
+    while line.start < source.len() {
+        let text = std.text.trim(without_quote_marks(source[line.start..line.end]))
+        if fence == "$$$$" && text.is_empty() { return false }
+        if fence == "$$$$" && text.ends_with(fence) { return true }
+        if text.starts_with(shortest) { return text.starts_with(fence) && is_run(text) }
+        line = line_at(source, line.next)
+    }
+    false
+}
+
+priv fn is_run(text: str) -> bool {
+    run_end(text, 0, text.len(), text.byte(0)) == text.len()
+}

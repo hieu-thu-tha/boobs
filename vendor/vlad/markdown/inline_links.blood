@@ -1,0 +1,142 @@
+namespace markdown
+
+priv fn open_image(mut scan: InlineScan, around: Surroundings) -> bool {
+    let at = scan.position
+    if at + 1 >= scan.text.len() || scan.text.byte(at + 1) != '[' { return false }
+    open_bracket(mut scan, around, .Image, 2)
+}
+
+priv fn open_bracket(mut scan: InlineScan, around: Surroundings, kind: BracketKind, width: u64) -> bool {
+    if scan.brackets.len() >= MOST_OPEN_INLINES { return false }
+    let start = scan.position
+    flush_text(mut scan, around, start)
+    scan.brackets.push(scan.tokens.len())
+    scan.tokens.push(.Bracket(Bracket { range: Range { start, end: start + width }, kind }))
+    move_past(mut scan, start + width)
+    true
+}
+
+priv fn read_footnote_reference(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let .Some(end) = footnote_label_end(scan.text, start) else { return false }
+    if end >= segment_end(around.content, start) { return false }
+    let label = Range { start: start + 2, end }
+    if !around.labels.contains(footnote_key(scan.text[label.start..label.end])) { return false }
+    let marks = [Range { start, end: start + 2 }, Range { start: end, end: end + 1 }]
+    let content = InlineContent.FootnoteReference { label: source_range(around.content, label) }
+    finish_inline(mut scan, around, Range { start, end: end + 1 }, marks, move content)
+    true
+}
+
+@derive(Copy) priv struct OpenBracket { priv token: u64, priv bracket: Bracket }
+
+priv fn close_bracket(mut scan: InlineScan, around: Surroundings) -> bool {
+    let .Some(open) = innermost_bracket(scan) else { return false }
+    let at = scan.position
+    let found = if open.bracket.kind == .Inactive { Option<FoundLink>.None } else { find_link(scan, around, open.bracket, at) }
+    scan.brackets.truncate(scan.brackets.len() - 1)
+    match move found {
+        .None => {
+            let range = source_range(around.content, open.bracket.range)
+            scan.tokens[open.token] = .Finished(Inline { range, marks: [], content: .Text })
+            false
+        },
+        .Some(link) => {
+            finish_link(mut scan, around, open, move link)
+            true
+        },
+    }
+}
+
+priv fn innermost_bracket(scan: InlineScan) -> Option<OpenBracket> {
+    if scan.brackets.is_empty() { return .None }
+    let token = scan.brackets[scan.brackets.len() - 1]
+    if scan.tokens[token] is .Bracket(bracket) { .Some(OpenBracket { token, bracket }) } else { .None }
+}
+
+priv struct FoundLink { priv target: LinkTarget, priv end: u64 }
+
+priv fn find_link(scan: InlineScan, around: Surroundings, opening: Bracket, at: u64) -> Option<FoundLink> {
+    if scan_link_tail(scan.text, at + 1) is .Some(tail) {
+        let title: Option<Vec<Range>> = if tail.title is .Some(range) {
+            .Some(source_pieces(around.content, range))
+        } else {
+            .None
+        }
+        let destination = source_range(around.content, tail.destination)
+        return .Some(FoundLink { target: .Direct { destination, title: move title }, end: tail.end })
+    }
+    if scan_label(scan.text, at + 1) is .Some(label) {
+        return reference_link(scan, around, label.inner, label.end)
+    }
+    let .Some(own) = scan_label(scan.text, opening.range.end - 1) else { return .None }
+    if own.end != at + 1 { return .None }
+    let is_collapsed = scan.text[at + 1..scan.text.floor_char_boundary(std.num.min(at + 3, scan.text.len()))] == "[]"
+    reference_link(scan, around, own.inner, if is_collapsed { at + 3 } else { at + 1 })
+}
+
+priv fn reference_link(scan: InlineScan, around: Surroundings, label: Range, end: u64) -> Option<FoundLink> {
+    if !around.labels.contains(label_key(scan.text[label.start..label.end])) { return .None }
+    .Some(FoundLink { target: .Reference { label: source_range(around.content, label) }, end })
+}
+
+priv fn finish_link(mut scan: InlineScan, around: Surroundings, open: OpenBracket, move link: FoundLink) {
+    let at = scan.position
+    flush_text(mut scan, around, at)
+    let inner = take_tokens_after(mut scan, open.token)
+    let inlines = resolve_emphasis(around, move inner)
+    let start = open.bracket.range.start
+    let FoundLink { target, end } = move link
+    let is_image = open.bracket.kind == .Image
+    if !is_image {
+        inlines = without_bare_links(move inlines)
+        deactivate_brackets(mut scan)
+    }
+    let content: InlineContent = if is_image {
+        .Image { target: move target, inlines: move inlines }
+    } else {
+        .Link { target: move target, inlines: move inlines }
+    }
+    scan.text_start = start
+    finish_inline(mut scan, around, Range { start, end }, [open.bracket.range, Range { start: at, end }], move content)
+}
+
+priv fn take_tokens_after(mut scan: InlineScan, index: u64) -> Vec<Token> {
+    let taken: Vec<Token> = []
+    while scan.tokens.len() > index + 1 && scan.tokens.try_pop() is .Some(token) {
+        taken.push(move token)
+    }
+    scan.tokens.truncate(index)
+    taken.reverse()
+    taken
+}
+
+priv fn deactivate_brackets(mut scan: InlineScan) {
+    for index in 0..scan.brackets.len() {
+        let token = scan.brackets[index]
+        if scan.tokens[token] is .Bracket(bracket) && bracket.kind == .Link {
+            scan.tokens[token] = .Bracket(Bracket { kind: .Inactive, ..bracket })
+        }
+    }
+}
+
+priv fn without_bare_links(move inlines: Vec<Inline>) -> Vec<Inline> {
+    let kept: Vec<Inline> = []
+    for inline in move inlines {
+        append_inline(mut kept, without_bare_link(move inline))
+    }
+    kept
+}
+
+priv fn without_bare_link(move inline: Inline) -> Inline {
+    let Inline { range, marks, content } = move inline
+    let plain: InlineContent = match move content {
+        .Autolink { kind } => if marks.is_empty() { .Text } else { .Autolink { kind } },
+        .Emphasis { inlines } => .Emphasis { inlines: without_bare_links(move inlines) },
+        .Strong { inlines } => .Strong { inlines: without_bare_links(move inlines) },
+        .Strike { inlines } => .Strike { inlines: without_bare_links(move inlines) },
+        .Highlight { inlines } => .Highlight { inlines: without_bare_links(move inlines) },
+        other => other,
+    }
+    Inline { range, marks: move marks, content: move plain }
+}

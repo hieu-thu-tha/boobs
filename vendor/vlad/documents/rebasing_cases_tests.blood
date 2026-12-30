@@ -1,0 +1,31 @@
+namespace documents
+
+priv fn case_places(cell: str) -> Vec<Replacement> fails { std.Malformed, std.Overflow } {
+    let places: Vec<Replacement> = []
+    if cell == "nothing" { return places }
+    for written in cell.split(";") {
+        let halves = written.split(":")
+        let ends = halves[0].split("-")
+        let start = std.num.parse_u64(ends[0])?
+        let end = std.num.parse_u64(ends[1])?
+        places.push(replacing(start, end, halves[1]))
+    }
+    places
+}
+
+test "an edit is carried over another as the cases shared by the core and its clients say" {
+    provide { std.sys.SystemFs } {
+        let cases = std.sys.Fs.read_text("docs/specs/rebasing-cases.txt")?.lines()
+        assert cases.len() > 20
+        let wrong: Vec<str> = []
+        for case in cases {
+            let cells = case.split(" | ")
+            let precedence = if cells[3] == "earlier" { Precedence.Earlier } else { Precedence.Later }
+            let first = Revision { number: 0 }
+            let ours = Edit.new(first, case_places(cells[1])?)?
+            let carried = ours.rebased_over(Edit.new(first, case_places(cells[2])?)?, precedence).replacements().to_vec()
+            if carried != case_places(cells[4])? { wrong.push(cells[0].clone()) }
+        }
+        assert wrong == []
+    }
+}

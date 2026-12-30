@@ -1,0 +1,146 @@
+namespace documents
+
+priv const LARGEST_HISTORY: u64 = 67108864
+priv const STEP_COST: u64 = 64
+
+@derive(Copy, Eq) priv struct TextState { priv number: u64 }
+
+priv struct UndoStep {
+    priv replacements: Vec<Replacement>
+    priv selection: Option<Selection>
+    priv state: TextState
+}
+
+@derive(Copy) priv enum Streak {
+    Broken
+    Typing { client: ClientId, end: u64, last: Glyph }
+    Erasing { client: ClientId, at: u64 }
+}
+
+@derive(Copy, Eq) priv enum Glyph { Blank, Solid }
+
+@derive(Copy) priv enum Grouping {
+    Alone
+    Opening { client: ClientId }
+    Gathering { client: ClientId }
+}
+
+@derive(Copy) priv enum Keystroke {
+    Typed { start: u64, end: u64, glyph: Glyph }
+    TypedOver { end: u64, glyph: Glyph }
+    Erased { start: u64, end: u64 }
+    Other
+}
+
+priv struct History {
+    priv done: std.VecDeque<UndoStep>
+    priv undone: Vec<UndoStep>
+    priv streak: Streak
+    priv grouping: Grouping
+    priv size: u64
+}
+
+priv fn empty_history() -> History {
+    History { done: std.VecDeque.new(), undone: [], streak: .Broken, grouping: .Alone, size: 0 }
+}
+
+priv fn record_step(mut history: History, client: ClientId, applied: [Replacement], move step: UndoStep) {
+    split_group(mut history)
+    let keystroke = keystroke_of(applied, step.replacements)
+    let continues = continues_streak(history.streak, client, keystroke)
+    history.undone.clear()
+    history.streak = streak_after(client, keystroke)
+    if continues { extend_last_step(mut history, move step) } else { add_step(mut history, move step) }
+}
+
+priv fn record_whole_step(mut history: History, move step: UndoStep) {
+    split_group(mut history)
+    history.undone.clear()
+    history.streak = .Broken
+    add_step(mut history, move step)
+}
+
+priv fn add_step(mut history: History, move step: UndoStep) {
+    history.size += step_size(step)
+    history.done.push_back(step)
+    forget_oldest_steps(mut history)
+}
+
+priv fn take_last_step(mut history: History) -> Option<UndoStep> {
+    let .Some(step) = history.done.pop_back() else { return .None }
+    history.size -= step_size(step)
+    .Some(step)
+}
+
+priv fn keystroke_of(applied: [Replacement], inverse: [Replacement]) -> Keystroke {
+    if applied.len() != 1 { return .Other }
+    let added = applied[0].text
+    let removed = inverse[0].text
+    if added.is_empty() {
+        if !is_one_grapheme(removed) { return .Other }
+        return .Erased { start: applied[0].start, end: applied[0].end }
+    }
+    if !is_one_grapheme(added) { return .Other }
+    let glyph = if added.trim_view().is_empty() { Glyph.Blank } else { Glyph.Solid }
+    if removed.is_empty() {
+        .Typed { start: inverse[0].start, end: inverse[0].end, glyph }
+    } else {
+        .TypedOver { end: inverse[0].end, glyph }
+    }
+}
+
+priv fn is_one_grapheme(content: str) -> bool {
+    !content.is_empty() && std.text.next_grapheme(content, 0) == content.len()
+}
+
+priv fn continues_streak(streak: Streak, client: ClientId, keystroke: Keystroke) -> bool {
+    match (streak, keystroke) {
+        (.Typing { client: author, end, last }, .Typed { start, glyph, .. }) => {
+            author == client && start == end && !(last == .Blank && glyph == .Solid)
+        }
+        (.Erasing { client: author, at }, .Erased { start, end }) => {
+            author == client && (end == at || start == at)
+        }
+        _ => false,
+    }
+}
+
+priv fn streak_after(client: ClientId, keystroke: Keystroke) -> Streak {
+    match keystroke {
+        .Typed { end, glyph, .. } => .Typing { client, end, last: glyph },
+        .TypedOver { end, glyph } => .Typing { client, end, last: glyph },
+        .Erased { start, .. } => .Erasing { client, at: start },
+        .Other => .Broken,
+    }
+}
+
+priv fn extend_last_step(mut history: History, move latest: UndoStep) {
+    let .Some(step) = take_last_step(mut history) else { return }
+    step.replacements = [joined_inverse(step.replacements[0], latest.replacements[0])]
+    add_step(mut history, step)
+}
+
+priv fn joined_inverse(earlier: Replacement, latest: Replacement) -> Replacement {
+    if latest.text.is_empty() {
+        return Replacement { start: earlier.start, end: latest.end, text: earlier.text.clone() }
+    }
+    let text = if latest.start < earlier.start {
+        "${latest.text}${earlier.text}"
+    } else {
+        "${earlier.text}${latest.text}"
+    }
+    Replacement { start: latest.start, end: latest.start, text }
+}
+
+priv fn step_size(step: UndoStep) -> u64 {
+    let size = STEP_COST
+    for replacement in step.replacements { size += replacement.text.len() + (replacement.end - replacement.start) }
+    size
+}
+
+priv fn forget_oldest_steps(mut history: History) {
+    while history.size > LARGEST_HISTORY && history.done.len() > 1 {
+        let .Some(step) = history.done.pop_front() else { return }
+        history.size -= step_size(step)
+    }
+}

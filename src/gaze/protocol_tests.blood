@@ -1,0 +1,62 @@
+namespace boobs.gaze
+
+test "gaze rejects stale, future, reordered or cross-generation samples" {
+    let stream = Stream { state: State { generation: 2 }, tracking: true }
+    assert accept(mut stream, synthetic(5, 2, 2000), 2000)?
+    assert !accept(mut stream, synthetic(7, 1, 2200), 2200)?
+    assert !accept(mut stream, synthetic(7, 3, 2200), 2200)?
+    assert !accept(mut stream, synthetic(5, 2, 2100), 2100)?
+    assert !accept(mut stream, synthetic(4, 2, 2100), 2100)?
+    assert !accept(mut stream, synthetic(6, 2, 1999), 2100)?
+    assert !accept(mut stream, synthetic(6, 2, 2100), 2700)?
+    assert !accept(mut stream, synthetic(6, 2, std.u64.MAX), 2100)?
+    assert stream.seq == 5 && stream.state.valid
+}
+
+test "gaze rejects invalid wire values without poisoning the sequence number" {
+    let stream = Stream { state: State { generation: 2 }, tracking: true }
+    let line = r#"{"v":1,"type":"sample","seq":42,"t_ms":1860,"generation":2,"x":0.72,"y":0.41,"valid":true,"blink":false}"#
+    let bad: Vec<str> = [
+        line.replace("0.72", "1e999"),
+        line.replace("0.72", "NaN"),
+        line.replace("0.72", "-0.01"),
+        line.replace("0.41", "1.05"),
+        line.replace("0.72", "\"0.72\""),
+        line.replace("0.72", "null"),
+        line.replace("0.41", "0.41,\"y\":0.5"),
+        line.replace("true", "false"),
+        line.replace("false", "true"),
+        line.replace("\"v\":1", "\"v\":2"),
+        "$line{}",
+        "{",
+    ]
+    for b in bad { assert !(accept(mut stream, b, 1900) ?? false) }
+    assert stream.seq == 0 && !stream.state.valid
+    assert accept(mut stream, line, 1900)?
+    assert stream.state.x == 0.72 && stream.state.zone == "Right"
+}
+
+test "gaze framing keeps split records, takes newest point and clears on denial" {
+    let stream = Stream { state: State { generation: 2 } }
+    let tail = std.bytes.Bytes.new()
+    let status = r#"{"v":1,"type":"status","seq":1,"t_ms":100,"generation":2,"code":"tracking","target":0,"error_milli":38}"#
+    let line = synthetic(2, 2, 120)
+    let newest = synthetic(29, 2, 130)
+    assert !ingest(mut stream, mut tail, "$line\n", 120)
+    assert !ingest(mut stream, mut tail, status, 120)
+    assert ingest(mut stream, mut tail, "\r\n$line\n$newest\n$line\n", 130)
+    assert stream.state.status.contains("38/1000")
+    assert stream.state.live && stream.state.valid && stream.state.zone == "Right"
+    let denied = status.replace("tracking", "permission").replace("\"seq\":1", "\"seq\":30").replace("100,", "140,")
+    assert ingest(mut stream, mut tail, "$denied\n", 140)
+    assert stream.failed && !stream.state.valid && !stream.state.live
+    assert stream.state.status.contains("denied")
+}
+
+test "gaze refuses an oversized unterminated record" {
+    let stream = Stream { state: State { live: true } }
+    let tail = std.bytes.Bytes.new()
+    let data = Vec.filled<u8>(1025, 'a')
+    assert ingest(mut stream, mut tail, data, 0)
+    assert tail.len() == 1024 && stream.failed && !stream.state.live
+}

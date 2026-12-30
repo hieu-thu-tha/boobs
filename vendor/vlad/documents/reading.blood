@@ -1,0 +1,14 @@
+namespace documents
+
+pub fn Text.bytes_from(text: Text, byte: u64) -> [u8] {
+    if byte >= text.length { return "" }
+    let place = place_of(text.chunks, byte)
+    let chunk = text.chunks[place.chunk].bytes.view_of()
+    chunk[place.inside..chunk.len()]
+}
+
+pub fn Text.bytes_before(text: Text, byte: u64) -> [u8] {
+    if byte == 0 || byte > text.length { return "" }
+    let place = place_of(text.chunks, byte - 1)
+    text.chunks[place.chunk].bytes.view_range(0, place.inside + 1)
+}

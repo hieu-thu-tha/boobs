@@ -1,0 +1,131 @@
+namespace markdown
+
+priv fn read_code(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let opening = Range { start, end: run_end(scan.text, start, scan.text.len(), '`') }
+    let closing = if scan.unmatched_backticks.contains(opening.length()) {
+        Option<Range>.None
+    } else {
+        closing_run(scan.text, opening, '`')
+    }
+    let .Some(end) = closing else {
+        scan.unmatched_backticks.push(opening.length())
+        scan.position = opening.end
+        return true
+    }
+    let inner = code_without_padding(scan.text, Range { start: opening.end, end: end.start })
+    let marks = [Range { start, end: inner.start }, Range { start: inner.end, end: end.end }]
+    let pieces = source_pieces(around.content, inner)
+    finish_inline(mut scan, around, Range { start, end: end.end }, marks, .Code { pieces: move pieces })
+    true
+}
+
+priv fn closing_run(text: [u8], opening: Range, character: u8) -> Option<Range> {
+    let offset = opening.end
+    while offset < text.len() {
+        let start = std.bytes.find_byte(text, offset, text.len(), character)
+        let end = run_end(text, start, text.len(), character)
+        if start < end && end - start == opening.length() { return .Some(Range { start, end }) }
+        offset = std.num.max(end, start + 1)
+    }
+    .None
+}
+
+priv fn code_without_padding(text: [u8], inner: Range) -> Range {
+    if inner.length() < 2 { return inner }
+    if !is_code_padding(text[inner.start]) || !is_code_padding(text[inner.end - 1]) { return inner }
+    for offset in inner.start..inner.end {
+        if !is_code_padding(text[offset]) { return Range { start: inner.start + 1, end: inner.end - 1 } }
+    }
+    inner
+}
+
+priv fn is_code_padding(byte: u8) -> bool {
+    byte == ' ' || byte == '\n'
+}
+
+priv fn read_mathematics(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let opening = Range { start, end: run_end(scan.text, start, scan.text.len(), '$') }
+    let width = opening.length()
+    let can_open = width == 2 || (width == 1 && class_at(scan.text, opening.end) != .Whitespace)
+    let is_hopeless = !can_open || scan.unmatched_dollars.contains(width)
+    let closing = if is_hopeless { Option<Range>.None } else { closing_dollars(scan.text, opening) }
+    let .Some(end) = closing else {
+        if can_open { scan.unmatched_dollars.push(width) }
+        scan.position = opening.end
+        return true
+    }
+    let display: MathematicsDisplay = if width == 2 { .Block } else { .Inline }
+    let pieces = source_pieces(around.content, Range { start: opening.end, end: end.start })
+    let whole = Range { start, end: end.end }
+    finish_inline(mut scan, around, whole, [opening, end], .Mathematics { display, pieces: move pieces })
+    true
+}
+
+priv fn closing_dollars(text: str, opening: Range) -> Option<Range> {
+    let offset = opening.end
+    while offset < text.len() {
+        let byte = text.byte(offset)
+        if byte == '\\' {
+            offset += 2
+            continue
+        }
+        if byte != '$' {
+            offset += 1
+            continue
+        }
+        let run = Range { start: offset, end: run_end(text, offset, text.len(), '$') }
+        if run.length() == opening.length() && run.start > opening.end && can_close_mathematics(text, run) {
+            return .Some(run)
+        }
+        offset = run.end
+    }
+    .None
+}
+
+priv fn can_close_mathematics(text: str, run: Range) -> bool {
+    if run.length() == 2 { return true }
+    let before_digit = run.end < text.len() && std.text.is_ascii_digit(text.byte(run.end))
+    class_before(text, run.start) != .Whitespace && !before_digit
+}
+
+priv fn read_inline_html(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let .Some(end) = scan_inline_html(scan.text, start) else { return false }
+    let range = Range { start, end }
+    let pieces = source_pieces(around.content, range)
+    finish_inline(mut scan, around, range, [], .Html { pieces: move pieces })
+    true
+}
+
+priv fn read_entity(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let .Some(entity) = entity_at(scan.text, start) else { return false }
+    let Entity { text, end } = move entity
+    finish_inline(mut scan, around, Range { start, end }, [], .Entity { text: move text })
+    true
+}
+
+priv fn read_emoji(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let end = start + 1
+    while end < scan.text.len() && is_shortcode_byte(scan.text.byte(end)) {
+        end += 1
+    }
+    if end == start + 1 || end >= scan.text.len() || scan.text.byte(end) != ':' { return false }
+    let .Some(text) = emoji_named(scan.text[start + 1..end]) else { return false }
+    finish_inline(mut scan, around, Range { start, end: end + 1 }, [], .Emoji { text: move text })
+    true
+}
+
+priv fn is_shortcode_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '+' || byte == '-'
+}
+
+priv fn emoji_named(name: str) -> Option<str> {
+    let key = "|${name} "
+    let start = (EMOJI_NAMES.find(key) ?? return .None) + key.len()
+    let end = EMOJI_NAMES.find_from("|", start) ?? EMOJI_NAMES.len()
+    .Some(EMOJI_NAMES[start..end].clone())
+}

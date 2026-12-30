@@ -1,0 +1,167 @@
+namespace boobs.gaze
+
+// Both paths are application configuration, never relative to an open project.
+priv fn launch_command(home: str, model: str) -> std.sys.Command needs { std.sys.Env } {
+    let interpreter = if std.os.target() is .Windows { ".venv\\Scripts\\python.exe" } else { ".venv/bin/python3.12" }
+    let cmd = std.sys.command(std.path.join_in(std.path.host_flavor(), home, interpreter))
+    cmd.cwd = home.clone()
+    cmd.args = ["-I", "-B", "-u", "worker.py"]
+    let env: Vec<str> = ["EYETRAX_FACE_LANDMARKER_MODEL=$model"]
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("SystemRoot") is .Some(root) { env.push("SystemRoot=$root") }
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn local(input: std.sync.Channel<Command>, output: std.sync.Channel<Event>, start: Command, mut generation: u64) -> Option<Command> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let model = std.sys.Env.var("EYETRAX_FACE_LANDMARKER_MODEL") ?? ""
+    let home = std.sys.Env.var("BOOBS_GAZE_HOME") ?? ""
+    let error: str = if start.device > 99 {
+        "Choose camera 0–99"
+    } else if !std.path.OsPath.from_str(model).is_absolute() || !(std.sys.Fs.exists(model) ?? false) {
+        "Set EYETRAX_FACE_LANDMARKER_MODEL"
+    } else if !std.path.OsPath.from_str(home).is_absolute() {
+        "Set BOOBS_GAZE_HOME"
+    } else {
+        ""
+    }
+    if !error.is_empty() {
+        publish(output, State { generation, status: error })
+        return .None
+    }
+    let cmd = launch_command(home, model)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    if input.is_closed() { return .None }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => {
+        publish(output, State { generation, status: "Check gaze Python 3.12 setup" })
+        return .None
+    } }
+    supervise(move child, input, output, start, mut generation)
+}
+
+priv fn write_command(mut child: std.sys.IoChild, c: Command, seq: u64) -> bool needs { std.sys.Clock } {
+    let kind: str = match c.action {
+        .Start => "start",
+        .Calibrate => "calibrate",
+        .Target => "target",
+        .Finish => "finish",
+        .Pause => "pause",
+        .Off | .Replay => "stop",
+    }
+    let extra: str = match c.action {
+        .Start => ",\"device\":${c.device}",
+        .Target => ",\"target\":${c.target}",
+        _ => "",
+    }
+    let line = "{\"v\":1,\"type\":\"$kind\",\"seq\":$seq,\"generation\":${c.generation},\"t_ms\":${wall_ms()}$extra}\n"
+    // Never wait for a wedged worker to consume stdin.
+    (child.write_some(line) ?? 0) == line.len()
+}
+
+priv fn shutdown(move child: std.sys.IoChild, stop: Command, seq: u64) needs { std.sys.Process, std.sys.Clock } {
+    let _ = write_command(mut child, stop, seq)
+    child.close_stdin()
+    if (child.wait_within(250_000_000) ?? .None).is_some() {
+        let _ = std.sys.IoChild.wait(move child) ?? return
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+// A fragmented line can span any number of reads. Refuse an unbounded tail.
+priv fn ingest(mut stream: Stream, mut tail: std.bytes.Bytes, bytes: [u8], now: u64) -> bool {
+    let changed = false
+    for b in bytes {
+        if b == '\n' {
+            if accept(mut stream, tail.view_of(), now) ?? false { changed = true }
+            tail.clear()
+            if stream.failed { break }
+        } else if tail.len() >= 1024 {
+            stream.failed = true
+            stream.state = State { generation: stream.state.generation, status: "Invalid tracker message" }
+            return true
+        } else {
+            tail.push_byte(b)
+        }
+    }
+    changed
+}
+
+priv fn supervise(move child: std.sys.IoChild, input: std.sync.Channel<Command>, output: std.sync.Channel<Event>, start: Command, mut generation: u64) -> Option<Command> needs { std.sys.Process, std.sys.Clock } {
+    let stream = Stream { state: State { generation, status: "Starting camera" } }
+    publish(output, stream.state)
+    let seq: u64 = 1
+    let pending: Option<Command> = .None
+    let tail = std.bytes.Bytes.new()
+    let buffer = std.bytes.Bytes.new()
+    let last = std.sys.Clock.now()
+    let failure: str = "Tracker stopped"
+    let started = false
+    while !input.is_closed() {
+        if input.try_recv() is .Ok(c) {
+            if c.generation < generation { continue }
+            if c.generation == generation && c.action is .Start | .Replay { continue }
+            match c.action {
+                .Start | .Off | .Replay | .Pause => {
+                    pending = .Some(c)
+                    break
+                },
+                .Calibrate => {
+                    if c.generation == generation { continue }
+                    if !started {
+                        if !write_command(mut child, start, seq) { break }
+                        started = true
+                    }
+                    generation = c.generation
+                    stream.tracking = false
+                    stream.state = State { generation, status: "Calibrating", live: stream.state.live }
+                    publish(output, stream.state)
+                },
+                .Target => {
+                    if c.generation != generation || c.target == 0 || c.target != stream.state.target { continue }
+                },
+                .Finish => {
+                    if c.generation != generation || !stream.state.live || stream.state.target != 0 { continue }
+                },
+            }
+            seq += 1
+            if !write_command(mut child, c, seq) { break }
+        } else if !started {
+            // A queued Off or mode switch can supersede Start before the
+            // interpreter ever receives permission to initialize the camera.
+            if !write_command(mut child, start, seq) { break }
+            started = true
+        }
+        buffer.clear()
+        let eof = try { child.read_stdout_within(mut buffer, 15_000_000)? == 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => false,
+            std.sys.IoError { .. } => true,
+        }
+        if eof { break }
+        let now = wall_ms()
+        let tick = std.sys.Clock.now()
+        if ingest(mut stream, mut tail, buffer.view_of(), now) {
+            last = tick
+            if stream.failed {
+                failure = stream.state.status.clone()
+                break
+            }
+            publish(output, stream.state, stream.t_ms)
+        } else if stream.state.valid && !fresh(stream.t_ms, now) {
+            clear_point(mut stream.state, "Lost")
+            publish(output, stream.state)
+        }
+        let budget: u64 = if stream.seq == 0 { 20_000_000_000 } else { 3_000_000_000 }
+        if tick - last >= budget {
+            failure = "Tracker timed out"
+            break
+        }
+    }
+    let stop = Command { action: .Off, generation }
+    if pending is .Some(c) && c.action is .Pause { stop.action = .Pause }
+    shutdown(move child, stop, seq + 1)
+    if pending.is_none() && !input.is_closed() { publish(output, State { generation, status: failure }) }
+    pending
+}

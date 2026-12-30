@@ -1,0 +1,65 @@
+namespace markdown
+
+@derive(Copy) priv struct Segment { priv at: u64, priv source: u64, priv length: u64 }
+
+priv struct Content { priv text: std.bytes.Bytes, priv segments: Vec<Segment> }
+
+priv fn empty_content() -> Content {
+    Content { text: std.bytes.Bytes.new(), segments: [] }
+}
+
+priv fn content_of_lines(source: [u8], lines: [CodeLine]) -> Content {
+    let content = empty_content()
+    for line in lines {
+        if content.segments.len() > 0 { content.text.push_byte('\n') }
+        push_segment(mut content, source, line.range)
+    }
+    content
+}
+
+priv fn push_segment(mut content: Content, source: [u8], range: Range) {
+    content.segments.push(Segment { at: content.text.len(), source: range.start, length: range.length() })
+    content.text.push_bytes(source[range.start..range.end])
+}
+
+priv fn segment_index(content: Content, position: u64) -> u64 {
+    let low: u64 = 0
+    let high = content.segments.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if content.segments[middle].at <= position { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn segment_end(content: Content, position: u64) -> u64 {
+    let segment = content.segments[segment_index(content, position)]
+    segment.at + segment.length
+}
+
+priv fn source_position(content: Content, position: u64) -> u64 {
+    let segment = content.segments[segment_index(content, position)]
+    segment.source + (position - segment.at)
+}
+
+priv fn source_range(content: Content, range: Range) -> Range {
+    let start = source_position(content, range.start)
+    if range.is_empty() { return Range { start, end: start } }
+    Range { start, end: source_position(content, range.end - 1) + 1 }
+}
+
+priv fn source_pieces(content: Content, range: Range) -> Vec<Range> {
+    let pieces: Vec<Range> = []
+    if range.is_empty() { return pieces }
+    let index = segment_index(content, range.start)
+    while index < content.segments.len() && content.segments[index].at < range.end {
+        let segment = content.segments[index]
+        let start = std.num.max(range.start, segment.at)
+        let end = std.num.min(range.end, segment.at + segment.length)
+        if start < end {
+            pieces.push(Range { start: segment.source + start - segment.at, end: segment.source + end - segment.at })
+        }
+        index += 1
+    }
+    pieces
+}

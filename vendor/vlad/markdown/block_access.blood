@@ -1,0 +1,64 @@
+namespace markdown
+
+pub fn Document.count(document: Document) -> u64 {
+    let stretches = document.stretches.len()
+    if stretches == 0 { return 0 }
+    document.stretches[stretches - 1].first + document.stretches[stretches - 1].blocks.len()
+}
+
+pub fn Document.range(document: Document, index: u64) -> Range {
+    let place = document.place(index)
+    let at = document.stretches[place.stretch].at
+    let range = document.stretches[place.stretch].blocks[place.within].block.range
+    Range { start: at + range.start, end: at + range.end }
+}
+
+pub fn Document.block(document: Document, index: u64) -> Block {
+    let place = document.place(index)
+    let block = document.stretches[place.stretch].blocks[place.within].block.clone()
+    shift_block(mut block, Shift { removed: 0, inserted: document.stretches[place.stretch].at })
+    block
+}
+
+pub fn Document.blocks(document: Document) -> Vec<Block> {
+    [document.block(index) for index in 0..document.count()]
+}
+
+pub fn Document.block_at(document: Document, position: u64) -> Option<u64> {
+    let after = first_failing(document.count()) { index => document.range(index).start <= position }
+    if after == 0 { .None } else { .Some(after - 1) }
+}
+
+pub fn Document.headings(document: Document) -> Vec<HeadingPlace> {
+    let headings: Vec<HeadingPlace> = []
+    for stretch in document.stretches {
+        for heading in stretch.headings {
+            headings.push(HeadingPlace { block: stretch.first + heading.block, ..heading })
+        }
+    }
+    headings
+}
+
+pub fn Document.heading_level(document: Document, index: u64) -> Option<HeadingLevel> {
+    let place = document.place(index)
+    if document.stretches[place.stretch].blocks[place.within].block.content is .Heading { level, .. } { .Some(level) } else { .None }
+}
+
+pub fn Document.is_html(document: Document, index: u64) -> bool {
+    let place = document.place(index)
+    document.stretches[place.stretch].blocks[place.within].block.content is .Html { .. }
+}
+
+fn Document.blocks_touching(document: Document, range: Range) -> Vec<Block> {
+    let touching: Vec<Block> = []
+    let first = first_failing(document.count()) { index => document.range(index).end < range.start }
+    for index in first..document.count() {
+        if document.range(index).start > range.end { break }
+        touching.push(document.block(index))
+    }
+    touching
+}
+
+fn Document.blocks_at(document: Document, position: u64) -> Vec<Block> {
+    document.blocks_touching(Range { start: position, end: position })
+}

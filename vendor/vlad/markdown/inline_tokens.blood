@@ -1,0 +1,168 @@
+namespace markdown
+
+priv const MOST_OPEN_INLINES: u64 = 256
+priv const LONGEST_DELIMITER_RUN: u64 = 64
+
+@derive(Copy) priv struct Surroundings {
+    priv source: view str
+    priv content: view Content
+    priv labels: view Map<str, u64>
+}
+
+priv enum Token {
+    Finished { inline: Inline }
+    Delimiter { run: DelimiterRun }
+    Bracket { opening: Bracket }
+}
+
+@derive(Copy) priv struct DelimiterRun {
+    priv character: u8
+    priv range: Range
+    priv length: u64
+    priv opens: bool
+    priv closes: bool
+}
+
+@derive(Copy, Eq) priv enum BracketKind { Link, Image, Inactive }
+
+@derive(Copy) priv struct Bracket { priv range: Range, priv kind: BracketKind }
+
+priv struct InlineScan {
+    priv text: str
+    priv position: u64
+    priv text_start: u64
+    priv tokens: Vec<Token>
+    priv brackets: Vec<u64>
+    priv unmatched_backticks: Vec<u64>
+    priv unmatched_dollars: Vec<u64>
+}
+
+priv fn parse_inlines(around: Surroundings) -> Vec<Inline> {
+    let scan = InlineScan {
+        text: std.text.from_utf8_lossy(around.content.text.view_of()),
+        position: 0,
+        text_start: 0,
+        tokens: [],
+        brackets: [],
+        unmatched_backticks: [],
+        unmatched_dollars: [],
+    }
+    while scan.position < scan.text.len() {
+        if !read_token(mut scan, around) { scan.position += 1 }
+    }
+    let end = scan.text.len()
+    flush_text(mut scan, around, end)
+    resolve_emphasis(around, move scan.tokens)
+}
+
+priv fn read_token(mut scan: InlineScan, around: Surroundings) -> bool {
+    match scan.text.byte(scan.position) {
+        '\\' => read_escape(mut scan, around),
+        '`' => read_code(mut scan, around),
+        '*' | '_' | '~' | '=' => read_delimiters(mut scan, around),
+        '[' => read_footnote_reference(mut scan, around) || open_bracket(mut scan, around, .Link, 1),
+        '!' => open_image(mut scan, around),
+        ']' => close_bracket(mut scan, around),
+        '<' => read_pointed_autolink(mut scan, around) || read_inline_html(mut scan, around),
+        '&' => read_entity(mut scan, around),
+        '$' => read_mathematics(mut scan, around),
+        ':' => read_emoji(mut scan, around),
+        '\n' => read_line_break(mut scan, around),
+        _ => read_bare_link(mut scan, around),
+    }
+}
+
+priv fn flush_text(mut scan: InlineScan, around: Surroundings, end: u64) {
+    for piece in source_pieces(around.content, Range { start: scan.text_start, end }) {
+        scan.tokens.push(.Finished(Inline { range: piece, marks: [], content: .Text }))
+    }
+    scan.text_start = end
+}
+
+priv fn finish_inline(
+    mut scan: InlineScan,
+    around: Surroundings,
+    range: Range,
+    marks: [Range],
+    move content: InlineContent,
+) {
+    flush_text(mut scan, around, range.start)
+    let written: Vec<Range> = []
+    for mark in marks {
+        written.append_move(source_pieces(around.content, mark))
+    }
+    let inline = Inline { range: source_range(around.content, range), marks: move written, content: move content }
+    scan.tokens.push(.Finished(move inline))
+    move_past(mut scan, range.end)
+}
+
+priv fn move_past(mut scan: InlineScan, end: u64) {
+    scan.position = end
+    scan.text_start = end
+}
+
+priv fn read_escape(mut scan: InlineScan, around: Surroundings) -> bool {
+    let at = scan.position
+    if at + 1 >= scan.text.len() { return false }
+    let next = scan.text.byte(at + 1)
+    if next == '\n' {
+        flush_text(mut scan, around, at)
+        push_line_break(mut scan, around, at, at + 1, .HardBreak)
+        return true
+    }
+    if !is_ascii_punctuation(next) { return false }
+    finish_inline(mut scan, around, Range { start: at, end: at + 2 }, [Range { start: at, end: at + 1 }], .Escape)
+    true
+}
+
+priv fn read_line_break(mut scan: InlineScan, around: Surroundings) -> bool {
+    let line_ending = scan.position
+    let start = before_spacing(scan.text, scan.text_start, line_ending)
+    let is_hard = line_ending - start >= 2 && scan.text[line_ending - 2..line_ending] == "  "
+    flush_text(mut scan, around, start)
+    push_line_break(mut scan, around, start, line_ending, if is_hard { .HardBreak } else { .SoftBreak })
+    true
+}
+
+priv fn push_line_break(
+    mut scan: InlineScan,
+    around: Surroundings,
+    start: u64,
+    line_ending: u64,
+    move content: InlineContent,
+) {
+    let source_start = source_position(around.content, start)
+    let source_end = after_line_ending(around.source, source_position(around.content, line_ending))
+    let is_backslash = scan.text.byte(start) == '\\'
+    let marks: Vec<Range> = if is_backslash { [Range { start: source_start, end: source_start + 1 }] } else { [] }
+    let range = Range { start: source_start, end: source_end }
+    scan.tokens.push(.Finished(Inline { range, marks, content: move content }))
+    move_past(mut scan, line_ending + 1)
+}
+
+priv fn read_delimiters(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let character = scan.text.byte(start)
+    let end = run_end(scan.text, start, scan.text.len(), character)
+    let length = end - start
+    if length > LONGEST_DELIMITER_RUN || (character == '~' && length > 2) || (character == '=' && length != 2) {
+        scan.position = end
+        return true
+    }
+    let before = class_before(scan.text, start)
+    let after = class_at(scan.text, end)
+    let left = after != .Whitespace && (after != .Punctuation || before != .Word)
+    let right = before != .Whitespace && (before != .Punctuation || after != .Word)
+    let within_word = character == '_'
+    let run = DelimiterRun {
+        character,
+        range: Range { start, end },
+        length,
+        opens: left && (!within_word || !right || before == .Punctuation),
+        closes: right && (!within_word || !left || after == .Punctuation),
+    }
+    flush_text(mut scan, around, start)
+    scan.tokens.push(.Delimiter(run))
+    move_past(mut scan, end)
+    true
+}

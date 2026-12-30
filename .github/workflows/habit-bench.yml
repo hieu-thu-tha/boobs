@@ -1,0 +1,82 @@
+name: Habit Bench
+on:
+  pull_request:
+    paths:
+      - '**/AGENTS*.md'
+      - '**/.agents/skills/**'
+      - '**/.opencode/**'
+      - '**/opencode.json*'
+      - 'docs/agents/**'
+      - 'tools/habit-bench/**'
+      - 'tests/test_habit*.py'
+      - 'tools/boobs-check.py'
+      - 'tools/opencode_persistence_smoke.py'
+      - '.github/workflows/habit-bench.yml'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      model: {type: string, default: gpt-4.1-mini}
+      provider: {type: choice, options: [mock, openai], default: mock}
+      suite: {type: choice, options: [smoke, full], default: smoke}
+      case: {type: string, required: false}
+      repeat: {type: number, default: 1}
+      token_budget: {type: number, default: 240000}
+      case_budget: {type: number, default: 80000}
+      timeout: {type: number, default: 120}
+      steps: {type: number, default: 12}
+      concurrency: {type: number, default: 1}
+permissions:
+  contents: read
+concurrency:
+  group: habits-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  benchmark:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'schedule' && vars.HABIT_WEEKLY == 'true') ||
+      (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ (inputs.provider == 'openai' || (github.event_name != 'workflow_dispatch' && vars.HABIT_LIVE == 'true')) && 'habit-live' || 'habit-mock' }}
+    steps:
+      # Execute only trusted base code. Never run the candidate checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - run: sh tools/bootstrap --with-opencode
+      - name: Measure behavior
+        env:
+          HABIT_OPENAI_KEY: ${{ secrets.HABIT_OPENAI_KEY }}
+          HABIT_LIVE: ${{ (inputs.provider == 'openai' || (github.event_name != 'workflow_dispatch' && vars.HABIT_LIVE == 'true')) && '1' || '0' }}
+          MODEL: ${{ inputs.model || vars.HABIT_MODEL || 'gpt-4.1-mini' }}
+          SUITE: ${{ inputs.suite || (github.event_name == 'schedule' && 'full' || 'smoke') }}
+          CASE: ${{ inputs.case }}
+          REPEAT: ${{ inputs.repeat || (github.event_name == 'schedule' && vars.HABIT_REPEAT || '1') }}
+          BUDGET: ${{ inputs.token_budget || (github.event_name == 'schedule' && '800000' || '240000') }}
+          CASE_BUDGET: ${{ inputs.case_budget || '80000' }}
+          TIMEOUT: ${{ inputs.timeout || '120' }}
+          STEPS: ${{ inputs.steps || '12' }}
+          LANES: ${{ inputs.concurrency || '1' }}
+        run: |
+          options=()
+          if [[ -d candidate ]]; then options+=(--instructions candidate); fi
+          if [[ -n "$CASE" ]]; then options+=(--case "$CASE"); fi
+          if [[ "$HABIT_LIVE" != 1 ]]; then options+=(--mock); fi
+          python3 tools/habit-bench/run.py "${options[@]}" --model "$MODEL" --suite "$SUITE" \
+            --repeat "$REPEAT" --suite-budget "$BUDGET" --case-budget "$CASE_BUDGET" \
+            --timeout "$TIMEOUT" --steps "$STEPS" --concurrency "$LANES"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: habit-results
+          path: habit-results/
+          retention-days: 14

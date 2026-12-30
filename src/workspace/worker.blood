@@ -1,0 +1,65 @@
+namespace boobs.workspace
+
+@derive(Copy, Eq)
+pub enum Action { List, Read, Save, Diff, Preferences }
+
+pub struct Request {
+    pub action: Action
+    pub root: str
+    pub path: str = ""
+    pub generation: u64 = 0
+    pub text: str = ""
+    pub original: str = ""
+    pub force: bool = false
+    pub prefs: boobs.settings.Preferences = boobs.settings.Preferences {}
+}
+
+pub struct Entry {
+    pub name: str
+    pub path: str
+    pub folder: bool
+}
+
+pub struct Event {
+    pub action: Action
+    pub generation: u64 = 0
+    pub path: str = ""
+    pub text: str = ""
+    pub error: str = ""
+    pub conflict: bool = false
+    pub branch: str = ""
+    pub status: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+/// Provide std.sys.Env.Snapshot around the caller's task scope (SystemEnv is
+/// not fork-safe). Borrow both channels for the scope. Closing the input drains
+/// submitted work; closing the output also wakes a worker blocked on delivery.
+pub fn worker(input: std.sync.Channel<Request>, output: std.sync.Channel<Event>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    loop {
+        let request = input.recv() ?? return
+        let event = handle(request)
+        if output.send(move event).is_err() { return }
+    }
+}
+
+priv struct Problem { message: str }
+
+priv fn handle(request: Request) -> Event needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let event = Event { action: request.action, generation: request.generation, path: request.path.clone() }
+    if event.path.is_empty() && request.action is .List | .Diff {
+        event.path = request.root.clone()
+    }
+    try {
+        match request.action {
+            .List => event.entries = list(request.root, event.path)?,
+            .Read | .Save => file(request, mut event)?,
+            .Diff => changes(request.root, mut event)?,
+            .Preferences => event.error = boobs.settings.save(request.prefs),
+        }
+    } catch {
+        Problem { message } => event.error = message,
+    }
+    event
+}

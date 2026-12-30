@@ -1,0 +1,50 @@
+namespace boobs.sync
+
+test "stop targets the captured session exactly once while Beta streams" {
+    let a = opencode.SessionId { value: "A" }
+    let b = opencode.SessionId { value: "B" }
+    let s = State { online: true, sessions: [
+        Session { id: a.clone(), title: "Alpha", phase: .Running, opened: true },
+        Session { id: b.clone(), title: "Beta", phase: .Running, opened: true }
+    ] }
+    receive(mut s, opencode.Event { generation: 0, session: a.clone(), kind: .Delta, message_id: "first", text: "Partial" })
+    select_session(mut s, 1)
+    stop(mut s, a)
+    stop(mut s, a)
+    assert s.requests.len() == 1
+    assert s.requests[0].session == a
+    receive(mut s, opencode.Event { generation: 0, session: a.clone(), kind: .StepAborted })
+    assert s.sessions[0].phase == .Stopping
+    receive(mut s, opencode.Event { generation: 0, session: a.clone(), kind: .Interrupted })
+    receive(mut s, opencode.Event { generation: 0, session: b.clone(), kind: .Succeeded })
+    assert s.sessions[0].phase == .Interrupted
+    assert s.sessions[1].phase == .Completed
+    assert boobs.transcript.source(s.sessions[0].messages[0].body) == "Partial"
+}
+
+test "drop stale generations, dedupe sequenced events and retain repeated words" {
+    let a = opencode.SessionId { value: "A" }
+    let s = State { online: true, sessions: [Session { id: a.clone(), title: "Test" }] }
+    for seq in [1u64, 1u64, 2u64] {
+        receive(mut s, opencode.Event { generation: 0, session: a.clone(), kind: .Delta, message_id: "x", seq, text: "tick" })
+    }
+    assert boobs.transcript.source(s.sessions[0].messages[0].body) == "ticktick"
+    receive(mut s, opencode.Event { generation: 0, kind: .Disconnected })
+    receive(mut s, opencode.Event { generation: 0, session: a.clone(), kind: .Succeeded })
+    assert s.sessions[0].phase != .Completed
+    assert !s.online
+    assert s.retry > 0
+}
+
+test "prompt acknowledgement never establishes success or auto-approves" {
+    let id = opencode.SessionId { value: "A" }
+    let s = State { online: true, sessions: [Session { id: id.clone(), title: "Test", draft: "hello" }] }
+    send(mut s)
+    receive(mut s, opencode.Event { generation: 0, kind: .Reply, action: .Prompt, session: id.clone() })
+    receive(mut s, opencode.Event { generation: 0, kind: .Permission, session: id.clone(), request_id: "p1" })
+    assert s.requests.len() == 1
+    assert s.sessions[0].phase == .Queued
+    assert label(s.sessions[0]) == "Needs input"
+    receive(mut s, opencode.Event { generation: 0, kind: .Error, status: 401 })
+    assert !s.online && s.retry == 0
+}

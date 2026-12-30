@@ -1,0 +1,50 @@
+namespace documents
+
+priv const BYTE_ORDER_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF]
+
+@derive(Copy, Eq, Show) pub enum ByteOrderMark { Absent, Present }
+
+@derive(Copy, Eq, Show) pub enum LineEnding { LineFeed, CarriageReturnLineFeed }
+
+@derive(Copy, Eq, Show) pub struct NotText { pub offset: u64 }
+
+@derive(Eq, Show) pub struct FileText { pub byte_order_mark: ByteOrderMark, pub content: str }
+
+@derive(Copy, Eq) pub struct Fingerprint { priv digest: [u8; 32] }
+
+pub fn FileText.from_bytes(bytes: [u8]) -> FileText fails { NotText } {
+    let marked = bytes.len() >= 3 && std.bytes.eq(bytes[0..3], BYTE_ORDER_MARK)
+    let start = if marked { 3u64 } else { 0u64 }
+    let content = std.text.from_utf8_slice(bytes[start..bytes.len()]) catch {
+        std.Malformed { at, .. } => fail NotText { offset: start + at }
+    }
+    FileText { byte_order_mark: if marked { .Present } else { .Absent }, content }
+}
+
+pub fn FileText.to_bytes(file: FileText) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(file.content.len() + 3)
+    if file.byte_order_mark == .Present { bytes.push_bytes(BYTE_ORDER_MARK) }
+    bytes.push_str(file.content)
+    bytes.into_vec()
+}
+
+pub fn Text.line_ending(text: Text) -> LineEnding {
+    if text.line_count() == 1 { return .LineFeed }
+    let first_break = line_break(text, 0)
+    if first_break > 0 && byte_at(text, first_break - 1) == '\r' { .CarriageReturnLineFeed } else { .LineFeed }
+}
+
+pub fn LineEnding.applied_to(ending: LineEnding, content: str) -> str {
+    let plain = content.replace("\r\n", "\n")
+    match ending {
+        .LineFeed => plain,
+        .CarriageReturnLineFeed => plain.replace("\n", "\r\n"),
+    }
+}
+
+priv fn fingerprint_of(file: FileText) -> Fingerprint {
+    let hash = std.hash.Blake3.new()
+    if file.byte_order_mark == .Present { hash.update(BYTE_ORDER_MARK) }
+    hash.update(file.content)
+    Fingerprint { digest: hash.finish() }
+}

@@ -1,0 +1,240 @@
+namespace markdown
+
+priv struct Page { priv document: view Document, priv out: str }
+
+priv fn html_of(source: str) -> str {
+    let document = parse(source.clone())
+    let page = Page { document, out: "" }
+    write_blocks(mut page, document.blocks(), .Loose)
+    page.out.clone()
+}
+
+priv fn write_blocks(mut page: Page, blocks: [Block], spacing: Spacing) {
+    for index in 0..blocks.len() {
+        let is_tight_paragraph = spacing == .Tight && blocks[index].content is .Paragraph { .. }
+        if is_tight_paragraph {
+            if blocks[index].content is .Paragraph { inlines } { write_inlines(mut page, inlines) }
+            if index + 1 < blocks.len() { page.out.push("\n") }
+        } else {
+            write_block(mut page, blocks[index])
+        }
+    }
+}
+
+priv fn write_block(mut page: Page, block: Block) {
+    match block.content {
+        .Paragraph { inlines } => {
+            page.out.push("<p>")
+            write_inlines(mut page, inlines)
+            page.out.push("</p>\n")
+        },
+        .Heading { level, inlines } => {
+            let number: u64 = level
+            page.out.push("<h${number}>")
+            write_inlines(mut page, inlines)
+            page.out.push("</h${number}>\n")
+        },
+        .Quote { blocks } | .Callout { blocks, .. } | .Footnote { blocks, .. } => {
+            page.out.push("<blockquote>\n")
+            write_blocks(mut page, blocks, .Loose)
+            page.out.push("</blockquote>\n")
+        },
+        .List { numbering, spacing, items } => write_list(mut page, numbering, spacing, items),
+        .Table { alignments, header, rows } => write_table(mut page, alignments, header, rows),
+        .Code { origin, lines } => {
+            let language = if origin is .Fenced { language: .Some(range) } { unescaped(range.text(page.document.source())) } else { "" }
+            write_code(mut page, language, lines)
+        },
+        .Mermaid { lines } => write_code(mut page, "mermaid", lines),
+        .Mathematics { lines } => write_code(mut page, "math", lines),
+        .FrontMatter { lines } => write_code(mut page, "yaml", lines),
+        .Html { lines } => {
+            for line in lines {
+                page.out.push(verbatim_line(page.document.source(), line))
+                page.out.push("\n")
+            }
+        },
+        .Rule => page.out.push("<hr />\n"),
+        .Definition { .. } => {},
+    }
+}
+
+priv fn verbatim_line(source: str, line: CodeLine) -> str {
+    let text = std.text.repeat(" ", line.padding)
+    text.push(line.range.text(source))
+    text
+}
+
+priv fn write_code(mut page: Page, language: str, lines: [CodeLine]) {
+    page.out.push("<pre><code")
+    if !language.is_empty() { page.out.push(" class=\"language-${escaped_html(language)}\"") }
+    page.out.push(">")
+    for line in lines {
+        page.out.push(escaped_html(verbatim_line(page.document.source(), line)))
+        page.out.push("\n")
+    }
+    page.out.push("</code></pre>\n")
+}
+
+priv fn write_list(mut page: Page, numbering: Numbering, spacing: Spacing, items: [ListItem]) {
+    let name = if numbering is .Bullet { "ul" } else { "ol" }
+    page.out.push("<${name}")
+    if numbering is .Ordered(first) && first != 1 { page.out.push(" start=\"${first}\"") }
+    page.out.push(">\n")
+    for item in items {
+        page.out.push("<li>")
+        if item.task is .Some(task) {
+            page.out.push("<input ${if task.state == .Done { "checked=\"\" " } else { "" }}disabled=\"\" type=\"checkbox\"> ")
+        }
+        let begins_inline = holds_only_definitions(item.blocks) || (spacing == .Tight && item.blocks[0].content is .Paragraph { .. })
+        if !begins_inline { page.out.push("\n") }
+        write_blocks(mut page, item.blocks, spacing)
+        page.out.push("</li>\n")
+    }
+    page.out.push("</${name}>\n")
+}
+
+priv fn holds_only_definitions(blocks: [Block]) -> bool {
+    for block in blocks {
+        if !is_definition(block) { return false }
+    }
+    true
+}
+
+priv fn write_table(mut page: Page, alignments: [Alignment], header: TableRow, rows: [TableRow]) {
+    page.out.push("<table>\n<thead>\n")
+    write_row(mut page, alignments, header, "th")
+    page.out.push("</thead>\n")
+    if rows.len() > 0 {
+        page.out.push("<tbody>\n")
+        for row in rows {
+            write_row(mut page, alignments, row, "td")
+        }
+        page.out.push("</tbody>\n")
+    }
+    page.out.push("</table>\n")
+}
+
+priv fn write_row(mut page: Page, alignments: [Alignment], row: TableRow, tag: str) {
+    page.out.push("<tr>\n")
+    for column in 0..alignments.len() {
+        let alignment = match alignments[column] {
+            .Unset => "",
+            .Left => " align=\"left\"",
+            .Center => " align=\"center\"",
+            .Right => " align=\"right\"",
+        }
+        page.out.push("<${tag}${alignment}>")
+        if column < row.cells.len() { write_inlines(mut page, row.cells[column].inlines) }
+        page.out.push("</${tag}>\n")
+    }
+    page.out.push("</tr>\n")
+}
+
+priv fn write_inlines(mut page: Page, inlines: [Inline]) {
+    for inline in inlines {
+        write_inline(mut page, inline)
+    }
+}
+
+priv fn write_inline(mut page: Page, inline: Inline) {
+    let text = inline.range.text(page.document.source()).to_owned()
+    match inline.content {
+        .Text => page.out.push(escaped_html(text)),
+        .Escape => {
+            let character = text[1..].clone()
+            page.out.push(escaped_html(character))
+        },
+        .Entity { text: symbol } | .Emoji { text: symbol } => page.out.push(escaped_html(symbol)),
+        .SoftBreak => page.out.push("\n"),
+        .HardBreak => page.out.push("<br />\n"),
+        .Code { pieces } => page.out.push("<code>${escaped_html(joined(page, pieces, " "))}</code>"),
+        .Mathematics { pieces, .. } => page.out.push("<math>${escaped_html(joined(page, pieces, " "))}</math>"),
+        .Html { pieces } => page.out.push(joined(page, pieces, "\n")),
+        .Emphasis { inlines } => write_tagged(mut page, "em", inlines),
+        .Strong { inlines } => {
+            page.out.push("<strong>")
+            write_within_strong(mut page, inlines)
+            page.out.push("</strong>")
+        },
+        .Strike { inlines } => write_tagged(mut page, "del", inlines),
+        .Highlight { inlines } => {
+            page.out.push("==")
+            write_inlines(mut page, inlines)
+            page.out.push("==")
+        },
+        .Link { target, inlines } => {
+            page.out.push("<a href=\"${page_address(page, target)}\"${page_title(page, target)}>")
+            write_inlines(mut page, inlines)
+            page.out.push("</a>")
+        },
+        .Image { target, inlines } => {
+            let alternative = escaped_html(alternative_text(page.document.source(), inlines))
+            page.out.push("<img src=\"${page_address(page, target)}\" alt=\"${alternative}\"${page_title(page, target)} />")
+        },
+        .Autolink { .. } => {
+            let source = page.document.source()
+            let address = escaped_address(autolink_address(source, inline) ?? "")
+            let written = autolink_text(source, inline)
+            let shown = escaped_html(if inline.marks.is_empty() { written.to_owned() } else { decoded_text(written, .Kept) })
+            page.out.push("<a href=\"${address}\">${shown}</a>")
+        },
+        .FootnoteReference { label } => page.out.push("<sup>${label.text(page.document.source())}</sup>"),
+    }
+}
+
+priv fn write_within_strong(mut page: Page, inlines: [Inline]) {
+    for inline in inlines {
+        if inline.content is .Strong { inlines: inner } { write_within_strong(mut page, inner) } else { write_inline(mut page, inline) }
+    }
+}
+
+priv fn write_tagged(mut page: Page, tag: str, inlines: [Inline]) {
+    page.out.push("<${tag}>")
+    write_inlines(mut page, inlines)
+    page.out.push("</${tag}>")
+}
+
+priv fn joined(page: Page, pieces: [Range], separator: str) -> str {
+    let source = page.document.source()
+    let text = ""
+    for index in 0..pieces.len() {
+        if index > 0 && pieces[index].start > pieces[index - 1].end + (if source.byte(pieces[index - 1].end) == '\\' { 1 } else { 0 }) {
+            text.push(separator)
+        }
+        text.push(pieces[index].text(source))
+    }
+    text
+}
+
+priv fn page_address(page: Page, target: LinkTarget) -> str {
+    let resolved = page.document.resolve(target) ?? return "unresolved"
+    escaped_address(resolved.destination)
+}
+
+priv fn page_title(page: Page, target: LinkTarget) -> str {
+    let resolved = page.document.resolve(target) ?? return ""
+    if resolved.title is .Some(title) { " title=\"${escaped_html(title)}\"" } else { "" }
+}
+
+priv fn escaped_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn escaped_address(address: str) -> str {
+    let escaped = ""
+    for offset in 0..address.len() {
+        let byte = address.byte(offset)
+        if byte == '&' {
+            escaped.push("&amp;")
+        } else if byte == '\'' {
+            escaped.push("&#x27;")
+        } else if std.text.is_ascii_alnum(byte) || (byte < 128 && "-_.+!*(),%#@?=;:/~$".contains(std.text.from_scalar(byte.to_u32()))) {
+            escaped.push_byte(byte)
+        } else {
+            escaped.push("%")
+            escaped.push_hex_u64_upper(byte.to_u64(), 2)
+        }
+    }
+    escaped
+}

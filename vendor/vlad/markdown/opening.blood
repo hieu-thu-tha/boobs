@@ -1,0 +1,196 @@
+namespace markdown
+
+@derive(Copy) priv enum Opening {
+    Nothing
+    Container { cursor: Cursor }
+    LineConsumed
+}
+
+priv fn open_block(mut scan: Scan, source: [u8], cursor: Cursor, depth: u64) -> Opening {
+    let container = scan.nodes[scan.open[depth - 1]].kind
+    let found = indentation(source, cursor)
+    if found.columns >= CODE_INDENTATION {
+        if is_paragraph(innermost_kind(scan)) { return .Nothing }
+        close_to_depth(mut scan, source, depth)
+        let inside = past_columns(source, cursor, CODE_INDENTATION)
+        let index = open_node(mut scan, source, .Indented, inside)
+        add_verbatim_line(mut scan.nodes[index], source, inside)
+        return .LineConsumed
+    }
+    let start = past_indentation(source, cursor)
+    let opened = open_container(mut scan, source, cursor, start, depth, container)
+    if !(opened is .Nothing) { return opened }
+    if open_leaf(mut scan, source, start, found.columns, depth) { return .LineConsumed }
+    if is_paragraph(container) && depth == scan.open.len() && open_from_paragraph(mut scan, source, start) {
+        return .LineConsumed
+    }
+    if rule_range(source, start) is .Some(range) {
+        close_to_depth(mut scan, source, depth)
+        add_marked_leaf(mut scan, source, .Rule, start, range)
+        return .LineConsumed
+    }
+    open_item(mut scan, source, start, found.columns, depth, container)
+}
+
+priv fn open_container(
+    mut scan: Scan,
+    source: [u8],
+    cursor: Cursor,
+    start: Cursor,
+    depth: u64,
+    container: NodeKind,
+) -> Opening {
+    if depth > DEEPEST_NESTING { return .Nothing }
+    if quote_mark(source, cursor) is .Some(mark) {
+        close_to_depth(mut scan, source, depth)
+        let index = open_node(mut scan, source, .Quote, start)
+        scan.nodes[index].marks.push(mark.range)
+        return .Container(mark.after)
+    }
+    let .Some(label) = footnote_label(source, start) else { return .Nothing }
+    close_to_depth(mut scan, source, depth)
+    let after = past_indentation(source, past_bytes(start, label.end + 2 - start.offset))
+    let index = open_node(mut scan, source, .Footnote { label }, start)
+    scan.nodes[index].marks.push(Range { start: start.offset, end: after.offset })
+    .Container(after)
+}
+
+priv fn footnote_label(source: [u8], start: Cursor) -> Option<Range> {
+    let line = source[..start.line.end]
+    let .Some(end) = footnote_label_end(line, start.offset) else { return .None }
+    if end + 1 >= line.len() || line[end + 1] != ':' { return .None }
+    .Some(Range { start: start.offset + 2, end })
+}
+
+priv fn footnote_label_end(text: [u8], at: u64) -> Option<u64> {
+    if at + 3 >= text.len() || text[at] != '[' || text[at + 1] != '^' { return .None }
+    let end = at + 2
+    while end < text.len() && text[end] != ']' && text[end] != '[' && !is_whitespace(text[end]) {
+        end += 1
+    }
+    if end == at + 2 || end >= text.len() || text[end] != ']' { return .None }
+    .Some(end)
+}
+
+priv fn open_leaf(mut scan: Scan, source: [u8], start: Cursor, columns: u64, depth: u64) -> bool {
+    if atx_heading(source, start) is .Some(heading) {
+        close_to_depth(mut scan, source, depth)
+        let index = open_node(mut scan, source, .Heading { level: heading.level }, start)
+        scan.nodes[index].marks.push(heading.opening)
+        if !heading.content.is_empty() {
+            scan.nodes[index].lines.push(CodeLine { padding: 0, range: heading.content })
+        }
+        if heading.closing is .Some(closing) { scan.nodes[index].marks.push(closing) }
+        scan.nodes[index].end = trimmed(source, Range { start: start.offset, end: start.line.end }).end
+        close_innermost(mut scan, source)
+        return true
+    }
+    if opening_fence(source, start, columns) is .Some(kind) {
+        close_to_depth(mut scan, source, depth)
+        let index = open_node(mut scan, source, kind, start)
+        let mark = trimmed(source, Range { start: start.offset, end: start.line.end })
+        scan.nodes[index].marks.push(mark)
+        scan.nodes[index].end = mark.end
+        return true
+    }
+    let rest = Range { start: start.offset, end: start.line.end }
+    if html_ending_for(source, rest, is_paragraph(innermost_kind(scan))) is .Some(ending) {
+        close_to_depth(mut scan, source, depth)
+        let index = open_node(mut scan, source, .Html { ending }, start)
+        add_verbatim_line(mut scan.nodes[index], source, start)
+        if html_ends_on(source, rest, ending) { close_innermost(mut scan, source) }
+        return true
+    }
+    open_mathematics(mut scan, source, start, depth)
+}
+
+priv fn open_mathematics(mut scan: Scan, source: [u8], start: Cursor, depth: u64) -> bool {
+    let line = trimmed(source, Range { start: start.offset, end: start.line.end })
+    let opening = Range { start: line.start, end: line.start + 2 }
+    if !source[line.start..line.end].starts_with(b"$$") { return false }
+    let whole = line.length() == 2
+    let closed = line.length() > 4 && source[line.end - 2] == '$' && source[line.end - 1] == '$'
+        && after_terminator(source[..line.end], opening.end, b"$$") == Option.Some(line.end)
+    if !whole && !closed { return false }
+    close_to_depth(mut scan, source, depth)
+    let index = open_node(mut scan, source, .Mathematics, start)
+    scan.nodes[index].marks.push(opening)
+    scan.nodes[index].end = line.end
+    if closed {
+        scan.nodes[index].lines.push(CodeLine { padding: 0, range: Range { start: opening.end, end: line.end - 2 } })
+        scan.nodes[index].marks.push(Range { start: line.end - 2, end: line.end })
+        close_innermost(mut scan, source)
+    }
+    true
+}
+
+priv fn add_marked_leaf(mut scan: Scan, source: [u8], kind: NodeKind, start: Cursor, mark: Range) {
+    let index = open_node(mut scan, source, kind, start)
+    scan.nodes[index].marks.push(mark)
+    scan.nodes[index].end = mark.end
+    close_innermost(mut scan, source)
+}
+
+priv fn add_verbatim_line(mut node: Node, source: [u8], cursor: Cursor) {
+    let line = rest_of_line(cursor)
+    node.lines.push(line)
+    let blank = trimmed(source, line.range).is_empty()
+    if !(node.kind is .Indented) || !blank { node.end = line.range.end }
+}
+
+priv fn open_from_paragraph(mut scan: Scan, source: [u8], start: Cursor) -> bool {
+    let index = innermost(scan)
+    if setext_underline(source, start) is .Some(underline) {
+        settle_definitions(mut scan, source, index)
+        if scan.nodes[index].lines.is_empty() { return false }
+        scan.nodes[index].kind = .Heading { level: underline.level }
+        scan.nodes[index].marks.push(underline.range)
+        scan.nodes[index].end = underline.range.end
+        scan.open.truncate(scan.open.len() - 1)
+        return true
+    }
+    open_table(mut scan, source, start, index)
+}
+
+priv fn open_table(mut scan: Scan, source: [u8], start: Cursor, paragraph: u64) -> bool {
+    let delimiter = trimmed(source, Range { start: start.offset, end: start.line.end })
+    let count = scan.nodes[paragraph].lines.len()
+    if count == 0 || !is_delimiter_row(source, delimiter) { return false }
+    let header = scan.nodes[paragraph].lines[count - 1]
+    if pipe_positions(source, header.range).is_empty() { return false }
+    if split_cells(source, header.range).len() != split_cells(source, delimiter).len() { return false }
+    let header_line = line_containing(source, header.range.start)
+    scan.nodes[paragraph].lines.truncate(count - 1)
+    if count == 1 { scan.line_begins = scan.nodes[paragraph].begins } else { trim_end_of(mut scan.nodes[paragraph], source) }
+    let index = open_node(mut scan, source, .Table, Cursor { offset: header.range.start, ..cursor_at(header_line) })
+    scan.nodes[index].lines.push(header)
+    scan.nodes[index].marks.push(delimiter)
+    scan.nodes[index].end = delimiter.end
+    true
+}
+
+priv fn trim_end_of(mut paragraph: Node, source: [u8]) {
+    paragraph.end = trimmed(source, paragraph.lines[paragraph.lines.len() - 1].range).end
+}
+
+priv fn open_item(
+    mut scan: Scan,
+    source: [u8],
+    start: Cursor,
+    columns: u64,
+    depth: u64,
+    container: NodeKind,
+) -> Opening {
+    if depth > DEEPEST_NESTING { return .Nothing }
+    let .Some(item) = item_marker(source, start, is_paragraph(container)) else { return .Nothing }
+    close_to_depth(mut scan, source, depth)
+    let continues = if innermost_kind(scan) is .List { marker } { continues_list(marker, item.marker) } else { false }
+    if !continues {
+        if innermost_kind(scan) is .List { .. } { close_innermost(mut scan, source) }
+        let _ = open_node(mut scan, source, .List { marker: item.marker }, start)
+    }
+    let index = open_node(mut scan, source, .Item { content_columns: columns + item.width }, start)
+    scan.nodes[index].marks.push(item.range)
+    scan.nodes[index].end = item.range.end
+    .Container(item.after)
+}

@@ -1,0 +1,106 @@
+namespace boobs
+
+test "measurement marks the first turn and stops at tick 100" {
+    provide { std.sys.Host } {
+        let probe = NativeCheck {}
+        assert !measure_frame(0, mut probe) && !probe.passed
+        assert !measure_frame(1, mut probe) && probe.passed
+        assert !measure_frame(1, mut probe)
+        assert !measure_frame(99, mut probe)
+        assert measure_frame(100, mut probe)
+    }
+}
+
+test "busy Public frame leaves room for file results, gaze and chat" {
+    let app = App { prefs: boobs.settings.Preferences {} }
+    let events = std.sync.Channel.new<opencode.Event>(129)
+    let files = std.sync.Channel.new<boobs.workspace.Event>(17)
+    let points = std.sync.Channel.new<boobs.gaze.Event>(33)
+    defer std.sync.Channel.release(move events)
+    defer std.sync.Channel.release(move files)
+    defer std.sync.Channel.release(move points)
+
+    app.agent.online = true
+    app.agent.connection.base = "http://127.0.0.1:4000"
+    for _ in 0..129u64 {
+        assert events.try_send(opencode.Event { generation: 99, kind: .Disconnected }).is_ok()
+    }
+    for i in 0..17u64 {
+        assert files.try_send(boobs.workspace.Event { action: .Read, path: "file$i", text: "body" }).is_ok()
+    }
+
+    // Get one genuine Public snapshot without opening a device.
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let commands = std.sync.Channel.new<boobs.gaze.Command>(1)
+        defer std.sync.Channel.release(move commands)
+        scope {
+            let worker = fork { boobs.gaze.worker(commands, points) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer std.sync.Channel.close(commands)
+            assert commands.try_send(boobs.gaze.Command { action: .Off, generation: 1 }).is_ok()
+            let sample = points.recv()?
+            for _ in 0..33u64 { assert points.try_send(sample.clone()).is_ok() }
+        }
+    }
+
+    let changed = drain_events(mut app, events, files, points) { 0u64 }
+    assert events.len() == 1 && files.len() == 1 && points.len() == 1
+    assert changed && reconcile_frame(mut app, changed)
+    assert app.url == app.agent.connection.base && app.prefs.server == app.url
+    assert app.work.len() == 1 && app.work[0].action == .Preferences
+    assert app.tabs.len() == 16 && boobs.editor.contents(app.tabs[15]) == "body"
+    assert app.gaze.status == "Public" && !app.gaze.live && app.gaze.generation == 1
+    assert app.agent.requests.is_empty() && app.camera.is_empty()
+
+    app.agent.sessions.push(boobs.sync.Session {
+        id: opencode.SessionId { value: "alpha" }, title: "A", draft: "hello", opened: true
+    })
+    boobs.sync.select_session(mut app.agent, 0)
+    boobs.sync.send(mut app.agent)
+    assert app.agent.requests.len() == 1 && app.agent.requests[0].action == .Prompt
+    assert drain_events(mut app, events, files, points) { 0u64 }
+    assert app.tabs.len() == 17 && app.work.len() == 1
+}
+
+test "subscription retries independently of a single diff refresh" {
+    let app = App { prefs: boobs.settings.Preferences {} }
+    let subscriptions = std.sync.Channel.new<opencode.Connection>(1)
+    defer std.sync.Channel.release(move subscriptions)
+    assert subscriptions.try_send(opencode.Connection {}).is_ok()
+    app.agent.connection.generation = 5
+    app.agent.subscribe = true
+    app.agent.refresh_diff = true
+    dispatch_session_effects(mut app, subscriptions)
+    assert app.agent.subscribe && !app.agent.refresh_diff
+    assert subscriptions.recv()?.generation == 0
+    dispatch_session_effects(mut app, subscriptions)
+    assert !app.agent.subscribe && subscriptions.len() == 1
+    assert subscriptions.recv()?.generation == 5
+    assert app.work.len() == 1 && app.work[0].action == .Diff
+}
+
+test "shutdown joins the disk worker during a pending save" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-close")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("edit.txt")?
+        std.sys.write_text(path, "before")?
+        let app = App { prefs: boobs.settings.Preferences { root: temp.path() } }
+        app.work.push(boobs.workspace.Request {
+            root: temp.path(), path: path.clone(), action: .Save, original: "before", text: "after"
+        })
+        let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+        let files = std.sync.Channel.new<boobs.workspace.Event>(1)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move files)
+        send_file_jobs(mut app, jobs)
+        assert jobs.len() == 1
+        scope {
+            let worker = fork { boobs.workspace.worker(jobs, files) }
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(files)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert std.sys.Fs.read_text(path)? == "after"
+    }
+}

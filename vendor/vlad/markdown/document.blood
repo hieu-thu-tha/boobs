@@ -1,0 +1,128 @@
+namespace markdown
+
+@derive(Eq, Show) pub struct Replacement { pub range: Range, pub text: str }
+
+@derive(Copy, Eq, Show) pub enum LinkTargets { Kept, Changed }
+
+@derive(Copy, Eq, Show) pub struct BlockChange { pub first: u64, pub removed: u64, pub inserted: u64, pub link_targets: LinkTargets }
+
+@derive(Copy, Eq, Show) pub struct InvalidRange { pub range: Range, pub length: u64 }
+
+pub struct Document {
+    priv source: str
+    priv stretches: Vec<Stretch>
+    priv labels: Map<str, u64>
+    priv read_end: u64
+}
+
+pub fn parse(move source: str) -> Document {
+    let length = source.len()
+    open(move source, length)
+}
+
+pub fn open(move source: str, first_part: u64) -> Document {
+    let document = Document { source: move source, stretches: [], labels: Map.new(), read_end: 0 }
+    let _ = document.read_past(first_part)
+    document
+}
+
+pub fn Document.source(document: Document) -> view str {
+    document.source
+}
+
+pub fn Document.read_end(document: Document) -> u64 {
+    document.read_end
+}
+
+pub fn Document.is_whole(document: Document) -> bool {
+    document.read_end >= document.source.len()
+}
+
+pub fn Document.read_past(mut document: Document, position: u64) -> BlockChange {
+    let count = document.count()
+    if document.is_whole() || document.read_end > position {
+        return BlockChange { first: count, removed: 0, inserted: 0, link_targets: .Kept }
+    }
+    let Scanned { scan, resumes_at } = scan_blocks(document.source, document.read_end) { start => start > position }
+    document.read_end = resumes_at ?? document.source.len()
+    document.take(scan, Range { start: count, end: count }, Shift { removed: 0, inserted: 0 })
+}
+
+pub fn Document.replace(mut document: Document, replacement: Replacement) -> BlockChange fails { InvalidRange } {
+    let range = replacement.range
+    if !is_valid_range(document.source, range) {
+        fail InvalidRange { range, length: document.source.len() }
+    }
+    let known = document.count()
+    let read = document.read_past(range.end)
+    let change = document.replace_within_read(replacement)
+    if read.inserted == 0 { return change }
+    let first = std.num.min(change.first, known)
+    BlockChange { first, removed: known - first, inserted: document.count() - first, link_targets: .Changed }
+}
+
+priv fn Document.replace_within_read(mut document: Document, replacement: Replacement) -> BlockChange {
+    let range = replacement.range
+    let source = with_replacement(document.source, replacement)
+    let shift = Shift { removed: range.length(), inserted: replacement.text.len() }
+    let read_end = shifted_position(document.read_end, shift)
+    if changes_front_matter(document, source, range) { return document.start_over(move source, read_end) }
+    let first = first_block_to_scan(document, line_containing(document.source, range.start).start)
+    let from = if first == 0 { 0 } else { document.line_start(first) }
+    let Scanned { scan, resumes_at } = scan_blocks(source, from) { start =>
+        start >= read_end || start + shift.removed >= range.end + shift.inserted && document.opens_fresh_block(start + shift.removed - shift.inserted)
+    }
+    let last = if resumes_at is .Some(start) { document.first_block_from_line(start + shift.removed - shift.inserted) } else { document.count() }
+    document.read_end = std.num.max(read_end, resumes_at ?? source.len())
+    document.source = move source
+    document.take(scan, Range { start: first, end: last }, shift)
+}
+
+priv fn Document.start_over(mut document: Document, move source: str, read_end: u64) -> BlockChange {
+    let removed = document.count()
+    document = open(move source, read_end)
+    BlockChange { first: 0, removed, inserted: document.count(), link_targets: .Changed }
+}
+
+priv fn Document.take(mut document: Document, scan: Scan, replaced: Range, shift: Shift) -> BlockChange {
+    let labels = labels_of_blocks(scan, document.source)
+    let changed = document.exchange_labels(replaced, labels)
+    let had_labels = document.has_labels_in(replaced)
+    let blocks = top_blocks(document.source, scan, document.labels, labels)
+    let inserted = blocks.len()
+    let has_labels = holds_any(labels)
+    document.put_blocks(replaced, move blocks, shift)
+    document.build_again_where_named(changed)
+    BlockChange {
+        first: replaced.start,
+        removed: replaced.length(),
+        inserted,
+        link_targets: if had_labels || has_labels { .Changed } else { .Kept },
+    }
+}
+
+priv fn with_replacement(source: str, replacement: Replacement) -> str {
+    let range = replacement.range
+    let replaced = std.text.with_capacity(source.len() + replacement.text.len())
+    replaced.push(source[..range.start])
+    replaced.push(replacement.text)
+    replaced.push(source[range.end..])
+    replaced
+}
+
+priv fn is_valid_range(source: str, range: Range) -> bool {
+    range.start <= range.end && range.end <= source.len()
+        && source.is_char_boundary(range.start) && source.is_char_boundary(range.end)
+}
+
+priv fn changes_front_matter(document: Document, source: str, edited: Range) -> bool {
+    let before = front_matter_end(document.source)
+    let after = front_matter_end(source)
+    if before is .Some(end) { return after is .None || edited.start <= end }
+    after is .Some(_)
+}
+
+priv fn first_block_to_scan(document: Document, edited_line: u64) -> u64 {
+    let first = first_failing(document.count()) { index => document.range(index).end < edited_line }
+    if first == 0 { 0 } else { document.fresh_block_at_or_before(first - 1) }
+}

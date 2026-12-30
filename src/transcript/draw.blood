@@ -1,0 +1,181 @@
+namespace boobs.transcript
+
+priv const PITCH: f32 = 20.0
+
+priv fn font(face: u8) -> ui.Font {
+    ui.Font { line_height: PITCH, trim_line_height: false, ..ui.Font.sized(14.0, face) }
+}
+
+priv fn color(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn style(ink: Ink) -> ui.Style {
+    ui.Style { color: .Some(color(ink.rgb)), font: font(ink.face) }
+}
+
+/// Call once inside a stable, message-specific parent. Width excludes bubble padding.
+pub fn draw<Msg>(b: Body, mut v: ui.View<Msg>, width: f32, copy: |move str| -> Msg) {
+    if width <= 0.0 { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col_ctx("markdown", ui.Box { w: .Fixed(width), gap: 8.0, style: clip }, b) { mut v, body =>
+        for i in 0..body.sections.len() {
+            if body.sections[i].is_empty() { continue }
+            v.col_ix_ctx(i, ui.Box { gap: 3.0 }, body.sections[i]) { mut v, parts =>
+                section(mut v, parts, width, copy)
+            }
+        }
+    }
+}
+
+priv fn section<Msg>(mut v: ui.View<Msg>, parts: [Part], width: f32, copy: |move str| -> Msg) {
+    for j in 0..parts.len() {
+        v.row_ix_ctx(j, ui.Box {}, parts[j]) { mut v, p =>
+            let room = margin(mut v, p, width)
+            match p.kind {
+                .Rule => {
+                    let rule = v.style(ui.Style { bg: .Some(color(MUTED).with_alpha(0.3)) })
+                    v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+                }
+                .Code => code(mut v, p, room, copy)
+                .Prose => prose(mut v, p, room)
+            }
+        }
+    }
+}
+
+priv fn margin<Msg>(mut v: ui.View<Msg>, p: Part, width: f32) -> f32 {
+    let room = width
+    if p.margin.quoted && room > 32.0 {
+        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(color(MINT).with_alpha(0.5)) }) })
+        v.spacer("inset", .Fixed(8.0), .Fixed(0.0))
+        room -= 10.0
+    }
+    if p.margin.depth > 0 {
+        let marker = style(Ink { rgb: MINT })
+        let size = std.num.max(20.0, v.measure_text(p.marker, marker.font) + 6.0)
+        let indent = std.num.min(room * 0.4, (p.margin.depth - 1).to_f32() * 20.0 + size)
+        if indent > size { v.spacer("nest", .Fixed(indent - size), .Fixed(0.0)) }
+        v.text_box("marker", p.marker, .Fixed(std.num.min(size, indent)), .Fixed(PITCH), v.style(marker))
+        room -= indent
+    }
+    std.num.max(room, 1.0)
+}
+
+priv fn code<Msg>(mut v: ui.View<Msg>, p: Part, width: f32, copy: |move str| -> Msg) {
+    let bg = color(0x1b1d21)
+    let panel = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(bg, color(0), 0.25)), radius: 6.0
+        border: .Some(color(MUTED).with_alpha(0.15)), border_w: 1.0
+    })
+    v.col_ctx("code", ui.Box { pad: ui.Insets.xy(10.0, 8.0), gap: 6.0, style: panel }, p) { mut v, p =>
+        v.row_ctx("header", ui.Box { align: .Center }, p) { mut v, p =>
+            let muted = Ink { face: ui.FACE_MONO, rgb: MUTED }
+            let label = if v.measure_text(p.language, font(muted.face)) + 84.0 <= width { p.language } else { "" }
+            v.text_box("language", label, .Fill, .Hug, v.style(style(muted)))
+            let button = v.style(ui.Style {
+                pad: ui.Insets.xy(8.0, 3.0), radius: 4.0, bg: .Some(bg)
+                hover_bg: .Some(ui.Color.over_srgb(bg, color(MINT), 0.1))
+                pressed_bg: .Some(ui.Color.over_srgb(bg, color(MINT), 0.2))
+                ..style(Ink { face: ui.FACE_MEDIUM, rgb: MINT })
+            })
+            v.button_styled("copy", "Copy", button, copy(p.text.clone()))
+        }
+        v.col_ctx("lines", ui.Box {}, p.text, code_lines)
+    }
+}
+
+priv fn code_lines<Msg>(mut v: ui.View<Msg>, text: str) {
+    let mono = v.style(style(Ink { face: ui.FACE_MONO }))
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line: view str = text[start..end]
+        if line.is_empty() {
+            v.spacer("blank-$start", .Fill, .Fixed(PITCH))
+        } else if line.contains("\t") {
+            v.label_styled(line.to_owned().replace("\t", "    "), mono)
+        } else {
+            v.label_styled(line, mono)
+        }
+        start = end + 1
+    }
+}
+
+priv fn prose<Msg>(mut v: ui.View<Msg>, p: Part, width: f32) {
+    if p.spans.is_empty() { return }
+    let ink = p.spans[0].ink
+    if p.spans.len() == 1 && !ink.strike && !ink.highlight && !p.text.contains("\n") {
+        v.text_box("text", p.text, .Fill, .Hug, v.style(style(ink)))
+        return
+    }
+    // A single accessible paragraph with colored native runs rather than a widget per word.
+    v.col_ctx("text", ui.Box {}, p) { mut v, p =>
+        v.describe_label(p.text)
+        let pen = Pen { width }
+        let from: u64 = 0
+        for span in p.spans {
+            pen.flow(mut v, p.text[from..span.end], span.ink)
+            from = span.end
+        }
+        v.spacer("lines", .Fill, .Fixed(pen.y + PITCH))
+    }
+}
+
+@derive(Copy) priv struct Pen { priv width: f32, priv x: f32 = 0.0, priv y: f32 = 0.0 }
+
+priv fn Pen.newline(mut pen: Pen) {
+    pen.x = 0.0
+    pen.y += PITCH
+}
+
+priv fn Pen.flow<Msg>(mut pen: Pen, mut v: ui.View<Msg>, text: str, ink: Ink) {
+    let face = font(ink.face)
+    let start: u64 = 0
+    while start < text.len() {
+        let (a, b) = std.text.next_word(text, start)
+        for i in start..a {
+            if text.byte(i) == '\n' {
+                pen.newline()
+            } else if pen.x > 0.0 {
+                pen.x += v.measure_text(" ", face)
+            }
+        }
+        if a == b { break }
+        let advance = v.measure_text(text[a..b], face)
+        if pen.x > 0.0 && pen.x + advance > pen.width { pen.newline() }
+        if advance <= pen.width {
+            pen.paint(mut v, text[a..b], ink, advance)
+        } else {
+            // A long URL or identifier can wrap even without spaces. Keep graphemes intact.
+            let left = a
+            let at = a
+            let used: f32 = 0.0
+            while at < b {
+                let next = std.text.next_grapheme(text, at)
+                let step = v.measure_text(text[at..next], face)
+                if used + step > pen.width && at > left {
+                    pen.paint(mut v, text[left..at], ink, used)
+                    pen.newline()
+                    left = at
+                    used = 0.0
+                }
+                used += step
+                at = next
+            }
+            pen.paint(mut v, text[left..at], ink, used)
+        }
+        start = b
+    }
+}
+
+priv fn Pen.paint<Msg>(mut pen: Pen, mut v: ui.View<Msg>, word: str, ink: Ink, advance: f32) {
+    let at = ui.Rect.new(pen.x, pen.y, advance + 1.0, PITCH)
+    if ink.highlight {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: color(MINT).with_alpha(0.18), radius: 2.0 })
+    }
+    if ink.strike {
+        let line = ui.Rect.new(pen.x, pen.y + PITCH * 0.5, advance, 1.0)
+        let _ = v.paint_rect(ui.PaintRect { at: line, fill: color(MUTED) })
+    }
+    let _ = v.paint_text(word, ui.PaintText { at, color: color(ink.rgb), font: font(ink.face) })
+    pen.x += advance
+}

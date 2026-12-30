@@ -1,0 +1,96 @@
+namespace boobs.workspace
+
+test "lazy tree reports direct children with absolute paths and routes preferences separately" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/project/src/nested")?
+        std.sys.Fs.make_dir_all("/project/.git")?
+        std.sys.write_text("/project/README", "root")?
+        std.sys.write_text("/project/src/nested/data", "child")?
+        let tree = handle(Request { action: .List, root: "/project", generation: 7 })
+        assert tree.error == ""
+        assert tree.path == "/project" && tree.generation == 7
+        assert tree.entries.len() == 2
+        assert tree.entries[0].folder && tree.entries[0].path == "/project/src"
+        assert !tree.entries[1].folder && tree.entries[1].name == "README"
+        let child = handle(Request { action: .List, root: "/project", path: tree.entries[0].path.clone() })
+        assert child.entries.len() == 1 && child.entries[0].name == "nested"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/preferences")
+        let saved = handle(Request {
+            action: .Preferences, root: "", generation: 8,
+            prefs: boobs.settings.Preferences { root: "/project", pane: 550 }
+        })
+        assert saved.error == "" && saved.generation == 8
+        assert boobs.settings.load().pane == 550
+    }
+}
+
+test "worker preserves raw UTF-8 and guards same-size external changes before saving" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-save")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let path = temp.join("mixed.txt")?
+        let original = "Hà Nội\r\none\n"
+        let external = "Hà Nội\r\ntwo\n"
+        let edit = "Hà Nội\r\nthree\n"
+        std.sys.write_text(path, original)?
+        let opened = handle(Request { action: .Read, root: root.clone(), path: path.clone() })
+        assert opened.error == "" && opened.text == original
+        std.sys.write_text(path, external)?
+        let save = Request {
+            action: .Save, root: root.clone(), path: path.clone(), generation: 19,
+            original: opened.text, text: edit.clone()
+        }
+        let input = std.sync.Channel.new<Request>(1)
+        let output = std.sync.Channel.new<Event>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        assert input.send(save.clone()).is_ok()
+        std.sync.Channel.close(input)
+        scope {
+            let task = fork { worker(input, output) }
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.close(output)
+        let conflict = output.recv()?
+        assert conflict.action is .Save && conflict.generation == 19 && conflict.path == path
+        assert conflict.conflict && conflict.text == external && conflict.error == ""
+        assert std.sys.Fs.read_text(path)? == external
+        save.force = true
+        let saved = handle(save)
+        assert !saved.conflict && saved.error == "" && saved.text == edit
+        assert std.sys.Fs.read_text(path)? == edit
+        let next = handle(Request {
+            action: .Save, root: root.clone(), path: path.clone(), original: saved.text, text: ""
+        })
+        assert next.error == "" && !next.conflict
+        assert std.sys.Fs.read_text(path)? == ""
+    }
+}
+
+test "force cannot replace lost, non-text, oversized, linked or out-of-project files" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.make_dir_all("/project-other")?
+        std.sys.write_text("/project-other/out", "outside")?
+        std.sys.write_text("/project/binary", "a\x00b")?
+        std.sys.Fs.write("/project/invalid", [255, 255])?
+        std.sys.Fs.write("/project/large", Vec.filled(MAX_TEXT + 1, 65))?
+        std.sys.Fs.symlink("/project-other", "/project/link")?
+        for path in [
+            "/project", "/project/missing", "/project/binary", "/project/invalid", "/project/large",
+            "/project/link/out", "/project/../project-other/out", "/project-other/out", "relative"
+        ] {
+            let request = Request { action: .Read, root: "/project", path: path.clone() }
+            assert !handle(request).error.is_empty()
+            request.action = .Save
+            request.force = true
+            request.text = "no"
+            assert !handle(request).error.is_empty()
+        }
+        assert !std.sys.Fs.exists("/project/missing")?
+        assert std.sys.Fs.read_text("/project-other/out")? == "outside"
+        assert std.sys.Fs.read_text("/project/binary")? == "a\x00b"
+        assert std.sys.Fs.lstat("/project/large")?.len == MAX_TEXT + 1
+    }
+}

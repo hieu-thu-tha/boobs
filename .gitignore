@@ -1,0 +1,17 @@
+/.blood-cache/
+/habit-results/
+.refs/
+.tools/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+.build/
+.venv*/
+__pycache__/
+.DS_Store
+*.pyc

@@ -1,0 +1,168 @@
+namespace boobs.editor
+
+priv const CLIENT: documents.ClientId = documents.ClientId { number: 1 }
+
+pub struct Buffer {
+    pub path: str
+    pub original: str
+    priv doc: documents.Document
+    priv ending: documents.LineEnding
+    priv bom: bool
+    priv modified: bool = false
+    priv focused: bool = false
+    priv dragging: bool = false
+    priv marked: str = ""
+    priv mark_caret: u64 = 0
+    priv clipboard: str = ""
+    priv goal: Option<u64> = .None
+    priv top: f32 = 0.0
+    priv left: f32 = 0.0
+    priv rows: u64 = 12
+    priv cols: u64 = 32
+}
+
+priv fn file_text(raw: str) -> documents.FileText {
+    // Blood strings are already valid UTF-8.
+    documents.FileText.from_bytes(raw) catch {
+        documents.NotText { .. } => documents.FileText { byte_order_mark: .Absent, content: raw.clone() }
+    }
+}
+
+pub fn open_file(path: str, raw: str) -> Buffer {
+    let doc = documents.Document.open(file_text(raw))
+    let ending = doc.text().line_ending()
+    let b = Buffer { path: path.clone(), original: raw.clone(), doc: move doc, ending, bom: raw.starts_with("\u{FEFF}") }
+    select(mut b, 0, 0)
+    b
+}
+
+pub fn contents(b: Buffer) -> str {
+    let text = b.doc.text().to_str()
+    if b.bom { "\u{FEFF}$text" } else { text }
+}
+
+/// A save callback names bytes, not necessarily the current revision. An undo during
+/// the write can leave Vlad at the *previous* clean state. Compare against the bytes
+/// the worker actually wrote, even in that case. Cache on edit, not per frame.
+priv fn matches_file(b: Buffer, raw: str) -> bool {
+    if !b.bom { return b.doc.text().holds(raw) }
+    raw.starts_with("\u{FEFF}") && b.doc.text().holds(raw[3..raw.len()])
+}
+
+pub fn dirty(b: Buffer) -> bool { b.modified || b.doc.conflict().is_some() }
+
+priv fn keep_draft(mut b: Buffer) {
+    b.doc.keep_ours() catch { documents.NoConflict { .. } => return }
+    b.modified = !matches_file(b, b.original)
+}
+
+priv fn mark_clean(mut b: Buffer) {
+    if (try b.doc.snapshot()).ok() is .Some(snapshot) { b.doc.record_saved(snapshot) }
+}
+
+pub fn saved(mut b: Buffer, raw: str) {
+    if b.doc.conflict().is_some() { keep_draft(mut b) }
+    b.doc.finish_undo_step()
+    let current = matches_file(b, raw)
+    if current {
+        mark_clean(mut b)
+    } else if dirty(b) && b.doc.has_unsaved_changes() {
+        // Record the new fingerprint, but never let an old acknowledgment reload
+        // the editor. Keep whatever was typed while the write was in flight.
+        if disk_changed(mut b, raw) { keep_draft(mut b) }
+    }
+    b.original = raw.clone()
+    b.modified = !current
+}
+
+/// External observation, never a save. A true result requires a decision in the
+/// workspace. Preserve the comparison baseline until a successful write or reload.
+pub fn disk_changed(mut b: Buffer, raw: str) -> bool {
+    if raw == b.original {
+        if b.doc.conflict().is_some() {
+            // A writer reverted its change. Refresh Vlad's disk fingerprint too:
+            // the same external contents could appear again after this reversion.
+            let _ = b.doc.record_disk_change(file_text(raw))
+            if b.doc.conflict().is_some() { keep_draft(mut b) }
+        }
+        return false
+    }
+    if dirty(b) {
+        // A save acknowledged after undo can leave the previous revision
+        // marked clean in the engine. Do not allow an automatic reload then.
+        if !b.doc.has_unsaved_changes() { return true }
+    } else if b.doc.has_unsaved_changes() {
+        mark_clean(mut b)
+    }
+    let _ = b.doc.record_disk_change(file_text(raw))
+    if b.doc.conflict().is_some() { return true }
+    b.original = raw.clone()
+    b.bom = raw.starts_with("\u{FEFF}")
+    b.modified = false
+    b.ending = b.doc.text().line_ending()
+    b.marked = ""
+    reveal(mut b)
+    false
+}
+
+priv fn selection(b: Buffer) -> documents.Selection {
+    b.doc.selection(CLIENT) ?? documents.Selection.caret(b.doc.text().start())
+}
+
+priv fn select(mut b: Buffer, anchor: u64, head: u64) {
+    let rev = b.doc.revision()
+    let selected: Option<()> = try b.doc.select(CLIENT, rev, anchor, head)
+    if selected.is_none() { return }
+    b.goal = .None
+    b.marked = ""
+}
+
+priv fn choose(mut b: Buffer, anchor: u64, head: u64) {
+    b.doc.finish_undo_step()
+    select(mut b, anchor, head)
+    reveal(mut b)
+}
+
+priv fn replace_range(mut b: Buffer, start: u64, end: u64, move text: str) {
+    let at = start + text.len()
+    let change = documents.Replacement { start, end, text: move text }
+    let .Some(edit) = (try documents.Edit.new(b.doc.revision(), [move change])).ok() else { return }
+    let applied: Option<documents.Edit> = try b.doc.apply(CLIENT, edit)
+    if applied.is_none() { return }
+    select(mut b, at, at)
+    b.modified = !matches_file(b, b.original)
+    reveal(mut b)
+}
+
+priv fn insert(mut b: Buffer, text: str) {
+    let span = selection(b).span()
+    replace_range(mut b, span.start().byte(), span.end().byte(), b.ending.applied_to(text))
+}
+
+pub fn undo(mut b: Buffer) {
+    b.marked = ""
+    b.goal = .None
+    let _ = b.doc.undo(CLIENT)
+    b.modified = !matches_file(b, b.original)
+    reveal(mut b)
+}
+
+pub fn redo(mut b: Buffer) {
+    b.marked = ""
+    b.goal = .None
+    let _ = b.doc.redo(CLIENT)
+    b.modified = !matches_file(b, b.original)
+    reveal(mut b)
+}
+
+pub fn find(mut b: Buffer, query: str) {
+    if query.is_empty() { return }
+    let text = b.doc.text().to_str()
+    let from = selection(b).span().end().byte()
+    let at = text.find_from(query, from) ?? (text.find(query) ?? text.len())
+    if at == text.len() { return }
+    let start = ui.edit_snap(text, 0, text.len(), at)
+    let end = ui.edit_snap(text, 0, text.len(), at + query.len())
+    if end < at + query.len() { end = std.text.next_grapheme(text, end) }
+    choose(mut b, start, end)
+}

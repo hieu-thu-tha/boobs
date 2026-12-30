@@ -1,0 +1,83 @@
+namespace markdown
+
+pub fn toggle_heading(document: Document, requested: Selection, level: HeadingLevel) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = selection.range()
+    if is_within_verbatim(document, range.start) || is_within_verbatim(document, range.end) { return .None }
+    let runs = text_runs(document, range)
+    if runs.is_empty() { return heading_on_blank_line(document, range.start, level) }
+    let mark = if are_all_at_level(runs, level) { "" } else { heading_mark(level) }
+    let replacements: Vec<Replacement> = []
+    for run in runs {
+        match run.kind {
+            .Cell => return .None,
+            .Heading { .. } => push_heading_change(mut replacements, source, run, mark),
+            .Paragraph => push_line_headings(mut replacements, source, run, range, mark),
+        }
+    }
+    let moved = selection_after(replacements, selection)
+    .Some(Edit { replacements: move replacements, selection: moved })
+}
+
+priv fn heading_mark(level: HeadingLevel) -> str {
+    let count: u64 = level
+    "${std.text.repeat("#", count)} "
+}
+
+priv fn are_all_at_level(runs: [TextRun], level: HeadingLevel) -> bool {
+    for run in runs {
+        let .Heading { level: current } = run.kind else { return false }
+        if current != level { return false }
+    }
+    true
+}
+
+priv fn heading_on_blank_line(document: Document, position: u64, level: HeadingLevel) -> Option<Edit> {
+    let source = document.source()
+    let line = line_containing(source, position)
+    let prefix = line_prefix(source[line.start..line.end])
+    if !is_blank_text(prefix.rest) || table_at(document.blocks_at(position), position).is_some() { return .None }
+    let insertion = Insertion { before_caret: heading_mark(level), after_caret: "" }
+    .Some(insertion_edit(source, Range { start: line.end - prefix.rest.len(), end: line.end }, insertion))
+}
+
+priv fn push_heading_change(mut replacements: Vec<Replacement>, source: str, heading: TextRun, mark: str) {
+    let is_underlined = heading.marks.is_empty() || source.byte(heading.marks[0].start) != '#'
+    if !is_underlined {
+        replacements.push(Replacement { range: heading.marks[0], text: mark.clone() })
+        for closing in heading.marks[1..] {
+            replacements.push(removal(closing))
+        }
+        return
+    }
+    if !mark.is_empty() {
+        replacements.push(insertion_at(heading.range.start, mark))
+        push_joined_lines(mut replacements, heading.inlines)
+    }
+    let text_end = heading.inlines[heading.inlines.len() - 1].range.end
+    replacements.push(removal(Range { start: text_end, end: heading.range.end }))
+}
+
+priv fn push_joined_lines(mut replacements: Vec<Replacement>, inlines: [Inline]) {
+    for index in 0..inlines.len() {
+        match inlines[index].content {
+            .SoftBreak | .HardBreak => {
+                let end = if index + 1 < inlines.len() { inlines[index + 1].range.start } else { inlines[index].range.end }
+                replacements.push(Replacement { range: Range { start: inlines[index].range.start, end }, text: " " })
+            },
+            _ => if inner_inlines(inlines[index]) is .Some(inner) { push_joined_lines(mut replacements, inner[..]) },
+        }
+    }
+}
+
+priv fn push_line_headings(mut replacements: Vec<Replacement>, source: str, paragraph: TextRun, range: Range, mark: str) {
+    let position = paragraph.range.start
+    while position < paragraph.range.end {
+        let line = line_containing(source, position)
+        if overlaps(Range { start: line.start, end: line.end }, range) { replacements.push(insertion_at(position, mark)) }
+        if line.next == line.end { return }
+        let quote = quote_length(source[line.next..line_at(source, line.next).end])
+        position = after_spacing(source, line.next + quote, source.len())
+    }
+}

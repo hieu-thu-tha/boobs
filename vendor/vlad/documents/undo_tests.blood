@@ -1,0 +1,174 @@
+namespace documents
+
+priv fn type_text(mut document: Document, client: ClientId, start: u64, content: str) fails { MalformedEdit, Stale, InvalidPosition } {
+    let at: u64 = 0
+    while at < content.len() {
+        let end = std.text.next_grapheme(content, at)
+        change_now(mut document, client, start + at, start + at, content[at..end])?
+        at = end
+    }
+}
+
+test "undo takes back one typed word at a time" {
+    let document = opened("")
+    type_text(mut document, ANA, 0, "olá mundo novo")?
+    let seen: Vec<str> = []
+    while document.undo(ANA).is_some() { seen.push(document.text().to_str()) }
+    assert seen == ["olá mundo ", "olá ", ""]
+}
+
+test "redo brings back everything undo took" {
+    let document = opened("")
+    type_text(mut document, ANA, 0, "olá mundo")?
+    while document.undo(ANA).is_some() {}
+    while document.redo(ANA).is_some() {}
+    assert document.text().to_str() == "olá mundo"
+}
+
+test "erasing in either direction is undone in one step" {
+    let document = opened("abcdef")
+    change_now(mut document, ANA, 2, 3, "")?
+    change_now(mut document, ANA, 1, 2, "")?
+    change_now(mut document, ANA, 1, 2, "")?
+    assert document.text().to_str() == "aef"
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "abcdef"
+}
+
+test "typing somewhere else starts another undo step" {
+    let document = opened("....")
+    change_now(mut document, ANA, 0, 0, "a")?
+    change_now(mut document, ANA, 4, 4, "b")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a...."
+}
+
+test "a pasted passage is an undo step of its own" {
+    let document = opened("")
+    type_text(mut document, ANA, 0, "ab")?
+    change_now(mut document, ANA, 2, 2, "colado")?
+    type_text(mut document, ANA, 8, "c")?
+    let _ = document.undo(ANA)
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "ab"
+}
+
+test "two people typing in the same place never share an undo step" {
+    let document = opened("")
+    change_now(mut document, ANA, 0, 0, "a")?
+    change_now(mut document, BIA, 1, 1, "b")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a"
+}
+
+test "a pause ends the undo step" {
+    let document = opened("")
+    change_now(mut document, ANA, 0, 0, "a")?
+    document.finish_undo_step()
+    change_now(mut document, ANA, 1, 1, "b")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a"
+}
+
+test "undo and redo restore the selection there was" {
+    let document = opened("um dois")
+    document.select(ANA, document.revision(), 7, 3)?
+    change_now(mut document, ANA, 3, 7, "2")?
+    put_caret(mut document, ANA, 0)?
+    let _ = document.undo(ANA)
+    assert selected(document, ANA) == .Some((7, 3))
+    let _ = document.redo(ANA)
+    assert selected(document, ANA) == .Some((0, 0))
+}
+
+test "a new edit discards what could be redone" {
+    let document = opened("")
+    change_now(mut document, ANA, 0, 0, "a")?
+    let _ = document.undo(ANA)
+    change_now(mut document, ANA, 0, 0, "b")?
+    assert document.redo(ANA) == .None
+}
+
+test "very old steps are forgotten so that history stays bounded" {
+    let document = opened("")
+    let megabyte = std.text.repeat("0123456789abcdef", 65536)
+    for _ in 0..70 { change_now(mut document, ANA, 0, document.text().len(), megabyte)? }
+    let undone: u64 = 0
+    while document.undo(ANA).is_some() { undone += 1 }
+    assert undone > 20 && undone < 40
+}
+
+test "undoing and redoing a large passage many times does not make history forget" {
+    let document = opened("")
+    change_now(mut document, ANA, 0, 0, "colado")?
+    change_now(mut document, ANA, 6, 6, std.text.repeat("0123456789abcdef", 524288))?
+    for _ in 0..12 {
+        let _ = document.undo(ANA)
+        let _ = document.redo(ANA)
+    }
+    let _ = document.undo(ANA)
+    let _ = document.undo(ANA)
+    assert document.text().is_empty()
+}
+
+test "undoing everything gives the first text back and redoing everything gives the last" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let first = random_text(mut random, 40)
+    let document = opened(first)
+    let caret: u64 = 0
+    for _ in 0..400 {
+        let text = document.text().to_str()
+        let here = text.floor_char_boundary(std.num.min(caret, text.len()))
+        let letter = PIECES[random.below(8)]
+        let replacements: Vec<Replacement> = match random.below(6) {
+            0 => random_replacements(mut random, text),
+            1 => [replacing(here, here, letter), replacing(text.len(), text.len(), letter)],
+            2 => [replacing(text.floor_char_boundary(std.num.max(here, 1) - 1), here, "")],
+            _ => [replacing(here, here, letter)],
+        }
+        let edit = document.apply(ANA, Edit.new(document.revision(), replacements)?)?
+        if !edit.is_empty() { caret = edit.replacements()[0].start + edit.replacements()[0].text.len() }
+    }
+    let last = document.text().to_str()
+    while document.undo(ANA).is_some() {}
+    assert document.text().to_str() == first
+    while document.redo(ANA).is_some() {}
+    assert document.text().to_str() == last
+}
+
+test "a document agrees with a simple model after any edits, undos and redos" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let expected = random_text(mut random, 400)
+    let document = opened(expected)
+    let done: Vec<str> = []
+    let undone: Vec<str> = []
+    for _ in 0..300 {
+        let action = random.below(5)
+        if action == 0 {
+            let edit = document.undo(ANA)
+            assert edit.is_some() == !done.is_empty()
+            if (try done.pop()).ok() is .Some(previous) {
+                undone.push(expected)
+                expected = previous
+            }
+        } else if action == 1 {
+            let edit = document.redo(BIA)
+            assert edit.is_some() == !undone.is_empty()
+            if (try undone.pop()).ok() is .Some(following) {
+                done.push(expected)
+                expected = following
+            }
+        } else {
+            document.finish_undo_step()
+            let edit = Edit.new(document.revision(), random_replacements(mut random, expected))?
+            let changed = replaced_in(expected, edit.replacements())
+            if !document.apply(ANA, edit)?.is_empty() {
+                done.push(expected)
+                undone.clear()
+                expected = changed
+            }
+        }
+        assert document.text().to_str() == expected
+        assert document.has_unsaved_changes() == !done.is_empty()
+    }
+}

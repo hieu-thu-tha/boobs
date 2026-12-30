@@ -1,0 +1,57 @@
+namespace documents
+
+test "everything typed between beginning and finishing an undo step is undone at once" {
+    let document = opened("um dois")
+    document.begin_undo_step(ANA)
+    change_now(mut document, ANA, 0, 2, "")?
+    change_now(mut document, ANA, 0, 0, "tres")?
+    change_now(mut document, ANA, 9, 9, " quatro")?
+    document.finish_undo_step()
+    assert document.text().to_str() == "tres dois quatro"
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "um dois"
+    assert document.undo(ANA).is_none()
+}
+
+test "redo brings a whole undo step back" {
+    let document = opened("abc")
+    document.begin_undo_step(ANA)
+    change_now(mut document, ANA, 3, 3, "d")?
+    change_now(mut document, ANA, 0, 1, "A")?
+    let _ = document.undo(ANA)
+    let _ = document.redo(ANA)
+    assert document.text().to_str() == "Abcd"
+}
+
+test "an edit after a finished undo step is undone on its own" {
+    let document = opened("")
+    document.begin_undo_step(ANA)
+    change_now(mut document, ANA, 0, 0, "ab")?
+    document.finish_undo_step()
+    change_now(mut document, ANA, 2, 2, "cd")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "ab"
+}
+
+test "someone else's edit splits an open undo step instead of joining it" {
+    let document = opened("....")
+    document.begin_undo_step(ANA)
+    change_now(mut document, ANA, 0, 0, "a")?
+    change_now(mut document, BIA, 5, 5, "b")?
+    change_now(mut document, ANA, 1, 1, "c")?
+    change_now(mut document, ANA, 2, 2, "d")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a....b"
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a...."
+}
+
+test "saving in the middle of an open undo step does not split it" {
+    let document = opened("")
+    document.begin_undo_step(ANA)
+    change_now(mut document, ANA, 0, 0, "a")?
+    document.record_saved(document.snapshot()?)
+    change_now(mut document, ANA, 1, 1, "b")?
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "" && document.has_unsaved_changes()
+}

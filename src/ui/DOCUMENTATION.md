@@ -1,0 +1,12 @@
+# Workspace window
+
+`window.blood` draws the rail, editor and conversation from `App` and emits
+`Msg` values to [the action handler](../app/DOCUMENTATION.md). Keys belong
+to persistent objects, not incoming deltas. A control acting on a session
+must capture its ID before focus can move. Pairing credentials go directly
+from clipboard to the action handler, never into a label or the settings file.
+
+Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
+the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).
+The CTO approved Bloodline as the first-run
+theme. The current native build still uses the original palette.

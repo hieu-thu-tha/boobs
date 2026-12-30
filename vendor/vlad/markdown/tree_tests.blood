@@ -1,0 +1,139 @@
+namespace markdown
+
+priv fn span(start: u64, end: u64) -> Range {
+    Range { start, end }
+}
+
+priv fn first_block(source: str) -> Block {
+    parse(source.clone()).blocks()[0].clone()
+}
+
+priv fn first_inlines(source: str) -> Vec<Inline> {
+    match first_block(source).content {
+        .Paragraph { inlines } | .Heading { inlines, .. } => inlines.clone(),
+        _ => [],
+    }
+}
+
+test "strong text knows the range of each of its marks" {
+    let inlines = first_inlines("a **b** c")
+    assert inlines[1].range == span(2, 7)
+    assert inlines[1].marks == [span(2, 4), span(5, 7)]
+    assert inlines[1].content == .Strong { inlines: [Inline { range: span(4, 5), marks: [], content: .Text }] }
+}
+
+test "a link knows its address and title apart from its marks" {
+    let link = first_inlines("[a](/u \"t\")")[0].clone()
+    assert link.marks == [span(0, 1), span(2, 11)]
+    assert link.content is .Link { target: .Direct { destination: Range { start: 4, end: 6 }, title: .Some(_) }, .. }
+}
+
+test "a heading hides its number signs and the space after them" {
+    assert first_block("## a ##").marks == [span(0, 3), span(4, 7)]
+}
+
+test "a callout is a quote whose first line names its kind" {
+    let callout = first_block("> [!WARNING]\n> a")
+    assert callout.content is .Callout { kind: .Warning, .. }
+    assert first_block("> [!OTHER]\n> a").content is .Quote { .. }
+}
+
+test "a task knows its box and its state" {
+    let .List { items, .. } = first_block("- [x] a\n- [ ] b").content else {
+        assert false
+        return
+    }
+    assert items[0].task == .Some(Task { range: span(2, 5), state: .Done })
+    assert items[1].task == .Some(Task { range: span(10, 13), state: .Open })
+}
+
+test "an ordered list knows its first number" {
+    assert first_block("7. a\n8. b").content is .List { numbering: .Ordered { first: 7 }, spacing: .Tight, .. }
+}
+
+test "a table knows the alignment of each column" {
+    let .Table { alignments, rows, .. } = first_block("|a|b|c|d|\n|-|:-|:-:|-:|\n|1|2|3|4|").content else {
+        assert false
+        return
+    }
+    assert alignments == [.Unset, .Left, .Center, .Right]
+    assert rows[0].cells[3].inlines[0].range == span(31, 32)
+}
+
+test "a fence knows its language and an indented block has none" {
+    assert first_block("```rust\na\n```").content is .Code { origin: .Fenced { language: .Some(Range { start: 3, end: 7 }) }, .. }
+    assert first_block("    a").content is .Code { origin: .Indented, .. }
+}
+
+test "a mermaid fence is a diagram and a double dollar fence is mathematics" {
+    assert first_block("```mermaid\ngraph TD\n```").content is .Mermaid { .. }
+    assert first_block("$$$$\nx\n$$$$").content is .Mathematics { .. }
+}
+
+test "mathematics inside text needs its dollars close to the formula" {
+    assert first_inlines("a $$x+1$$ b")[1].content is .Mathematics { display: .Inline, .. }
+    assert first_inlines("5 $$ and 6 $$").len() == 1
+}
+
+test "front matter is read only at the top" {
+    assert first_block("---\ntitle: a\n---\nb").content is .FrontMatter { .. }
+    assert parse("b\n\n---\ntitle: a\n---\n").blocks()[0].content is .Paragraph { .. }
+}
+
+test "a footnote reference needs its footnote" {
+    assert first_inlines("a[^1]\n\n[^1]: note")[1].content is .FootnoteReference { label: Range { start: 3, end: 4 } }
+    assert first_inlines("a[^1]").len() == 1
+}
+
+test "a reference link finds its definition" {
+    let document = parse("[a][B]\n\n[b]: /u 'title'")
+    let .Paragraph { inlines } = document.blocks()[0].content else {
+        assert false
+        return
+    }
+    let .Link { target, .. } = inlines[0].content else {
+        assert false
+        return
+    }
+    assert document.resolve(target) == .Some(Destination { destination: "/u", title: .Some("title") })
+}
+
+test "an emoji name becomes its symbol and an unknown name stays text" {
+    assert first_inlines(":tada:")[0].content == .Emoji { text: "🎉" }
+    assert first_inlines(":no_such_name:")[0].content == .Text
+}
+
+test "a tag in text is kept as text" {
+    assert first_inlines("a <b>c")[1].content is .Html { .. }
+    assert first_block("<div>\na\n</div>").content is .Html { .. }
+}
+
+test "a bare address is a link without marks" {
+    let inlines = first_inlines("see www.x.org.")
+    assert inlines[1].range == span(4, 13)
+    assert inlines[1].marks.is_empty()
+    assert autolink_address("see www.x.org.", inlines[1]) == .Some("http://www.x.org")
+}
+
+test "Windows line endings give the same blocks" {
+    let document = parse("# a\r\n\r\n- b\r\n- c\r\n")
+    assert document.blocks().len() == 2
+    assert document.blocks()[0].range == span(0, 3)
+    let .List { items, .. } = document.blocks()[1].content else {
+        assert false
+        return
+    }
+    assert items[1].blocks[0].range == span(14, 15)
+}
+
+test "www alone is text" {
+    assert first_inlines("www. a").len() == 1
+}
+
+test "text between two pairs of equal signs is highlighted" {
+    let inlines = first_inlines("a ==b *c*== d = e == f")
+    assert inlines[1].content is .Highlight { .. }
+    assert inlines[1].range == span(2, 11)
+    assert inlines[2].content is .Text
+    assert inlines.len() == 3
+}

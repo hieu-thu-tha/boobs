@@ -1,0 +1,54 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) priv struct CellSpan { priv segment: Range, priv content: Range }
+
+priv fn pipe_positions(source: [u8], row: Range) -> Vec<u64> {
+    let pipes: Vec<u64> = []
+    let offset = row.start
+    while offset < row.end {
+        if source[offset] == '|' { pipes.push(offset) }
+        offset += if source[offset] == '\\' { 2 } else { 1 }
+    }
+    pipes
+}
+
+priv fn split_cells(source: [u8], line: Range) -> Vec<CellSpan> {
+    let row = trimmed(source, line)
+    let cells: Vec<CellSpan> = []
+    let start = row.start
+    for pipe in pipe_positions(source, row) {
+        if pipe > row.start { cells.push(cell_span(source, Range { start, end: pipe })) }
+        start = pipe + 1
+    }
+    if start < row.end || cells.is_empty() { cells.push(cell_span(source, Range { start, end: row.end })) }
+    cells
+}
+priv fn cell_span(source: [u8], segment: Range) -> CellSpan {
+    let content = trimmed(source, segment)
+    if !content.is_empty() { return CellSpan { segment, content } }
+    let position = std.num.min(segment.start + 1, segment.end)
+    CellSpan { segment, content: Range { start: position, end: position } }
+}
+
+priv fn is_delimiter_row(source: [u8], row: Range) -> bool {
+    if row.is_empty() { return false }
+    for cell in split_cells(source, row) {
+        if delimiter_alignment(source, cell.content) is .None { return false }
+    }
+    true
+}
+
+priv fn delimiter_alignment(source: [u8], content: Range) -> Option<Alignment> {
+    if content.is_empty() { return .None }
+    let left = source[content.start] == ':'
+    let dashes = if left { content.start + 1 } else { content.start }
+    let end = run_end(source, dashes, content.end, '-')
+    let right = end + 1 == content.end && source[end] == ':'
+    if end == dashes || (end < content.end && !right) { return .None }
+    .Some(match (left, right) {
+        (true, true) => Alignment.Center,
+        (true, false) => Alignment.Left,
+        (false, true) => Alignment.Right,
+        (false, false) => Alignment.Unset,
+    })
+}

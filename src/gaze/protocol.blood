@@ -1,0 +1,108 @@
+namespace boobs.gaze
+
+priv struct Stream {
+    state: State
+    seq: u64 = 0
+    t_ms: u64 = 0
+    tracking: bool = false
+    failed: bool = false
+}
+
+priv fn fresh(t_ms: u64, now: u64) -> bool {
+    if t_ms > now { return t_ms - now <= 100 }
+    now - t_ms <= 500
+}
+
+priv fn sample(mut s: State, doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let valid = doc.field("valid")?.as_bool()?
+    let blink = doc.field("blink")?.as_bool()?
+    if !valid {
+        doc.field("x")?.as_null()?
+        doc.field("y")?.as_null()?
+        clear_point(mut s, if blink { "Blink" } else { "Lost" })
+        return true
+    }
+    let x = doc.field("x")?.as_f64()?
+    let y = doc.field("y")?.as_f64()?
+    if blink || !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 {
+        return false
+    }
+    s.valid = true
+    s.x = x
+    s.y = y
+    s.zone = if x <= 0.4 { "Left" } else if x >= 0.6 { "Right" } else { "Neutral" }
+    true
+}
+
+// Never forward text from the child into the UI, logs or project context.
+priv fn status(mut stream: Stream, doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let code = doc.field("code")?.as_str()?
+    let target = doc.field("target")?.as_u64()?
+    let error = doc.field("error_milli")?.as_u64()?
+    let pointing = code == "target" || code == "collect" || code == "retry"
+    if target > 9 || pointing != (target != 0) { return false }
+    let label: str = match code {
+        "ready" => "Live · Calibrate",
+        "target" => "Look at target $target",
+        "collect" => "Hold still · $target",
+        "retry" => "Retry target $target",
+        "finish" => "Press Finish",
+        "tracking" => "Live · RMSE $error/1000",
+        "permission" => "Camera permission denied",
+        "camera" => "Camera unavailable or denied",
+        "unplugged" => "Camera disconnected",
+        "model" => "Set EYETRAX_FACE_LANDMARKER_MODEL",
+        "setup" => "Check Python 3.12 and gaze pins",
+        "failed" => "Tracker failed",
+        _ => return false,
+    }
+    stream.failed = !pointing && code != "ready" && code != "finish" && code != "tracking"
+    stream.tracking = code == "tracking"
+    stream.state = State {
+        status: label, generation: stream.state.generation, target, live: !stream.failed,
+    }
+    true
+}
+
+// A line must contain exactly one complete document. Counting fields after
+// requiring each member also rejects duplicate keys and unexpected payloads.
+priv fn accept(mut stream: Stream, line: [u8], now: u64) -> bool fails { std.json.Bad } {
+    let reader = std.json.Cursor.new(line)
+    let .Some(doc) = reader.next_doc()? else { return false }
+    if !reader.at_end() || doc.field("v")?.as_u64()? != 1 { return false }
+    if doc.field("generation")?.as_u64()? != stream.state.generation { return false }
+    let seq = doc.field("seq")?.as_u64()?
+    let t_ms = doc.field("t_ms")?.as_u64()?
+    if seq <= stream.seq || t_ms < stream.t_ms || !fresh(t_ms, now) { return false }
+    let fields = doc
+    let count: u64 = 0
+    while fields.next_field()?.is_some() { count += 1 }
+    let kind = doc.field("type")?.as_str()?
+    let accepted = match kind {
+        "sample" => count == 9 && stream.tracking && sample(mut stream.state, doc)?,
+        "status" => count == 8 && status(mut stream, doc)?,
+        _ => false,
+    }
+    if accepted {
+        stream.seq = seq
+        stream.t_ms = t_ms
+    }
+    accepted
+}
+
+// 6.4-second loop: sweep both zones and the gap, blink, lose the face and
+// recover. Same wire format and validation as the camera, with an injected clock.
+priv fn synthetic(seq: u64, generation: u64, t_ms: u64) -> str {
+    let step = (seq - 1) % 64
+    let blink = step >= 14 && step < 17
+    let valid = !blink && step < 57
+    let point: str = if valid {
+        let travel = if step <= 28 { step } else { 56 - step }
+        let x = 0.15 + travel.to_f64() * 0.025
+        let y: f64 = if step <= 28 { 0.35 } else { 0.65 }
+        "\"x\":$x,\"y\":$y"
+    } else {
+        "\"x\":null,\"y\":null"
+    }
+    "{\"v\":1,\"type\":\"sample\",\"generation\":$generation,\"seq\":$seq,\"t_ms\":$t_ms,$point,\"valid\":$valid,\"blink\":$blink}"
+}

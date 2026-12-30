@@ -1,0 +1,181 @@
+namespace markdown
+
+priv const BLOCK_ELEMENTS: str = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul "
+
+@derive(Copy, Eq) priv enum HtmlEnding {
+    VerbatimElement
+    Comment
+    Instruction
+    Declaration
+    CharacterData
+    BlankLine
+}
+
+priv fn html_ending_for(source: [u8], range: Range, after_paragraph: bool) -> Option<HtmlEnding> {
+    let text = source[range.start..range.end]
+    if text.len() < 2 || text[0] != '<' { return .None }
+    if starts_verbatim_element(text) { return .Some(.VerbatimElement) }
+    if text.starts_with(b"<!--") { return .Some(.Comment) }
+    if text[1] == '?' { return .Some(.Instruction) }
+    if text.starts_with(b"<![CDATA[") { return .Some(.CharacterData) }
+    if text[1] == '!' && text.len() > 2 && std.text.is_ascii_alpha(text[2]) { return .Some(.Declaration) }
+    if starts_block_element(text) { return .Some(.BlankLine) }
+    if !after_paragraph && is_whole_tag(text) { return .Some(.BlankLine) }
+    .None
+}
+
+priv fn starts_verbatim_element(text: [u8]) -> bool {
+    let end = name_end(text, 1)
+    if end < text.len() && text[end] != '>' && !is_spacing(text[end]) { return false }
+    is_verbatim_name(text[1..end])
+}
+
+priv fn is_verbatim_name(name: [u8]) -> bool {
+    let lower = std.text.ascii_lower_str(std.text.from_utf8_lossy(name))
+    lower == "pre" || lower == "script" || lower == "style" || lower == "textarea"
+}
+
+priv fn starts_block_element(text: [u8]) -> bool {
+    let start: u64 = if text[1] == '/' { 2 } else { 1 }
+    let end = name_end(text, start)
+    if end == start { return false }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(text[start..end]))
+    if !BLOCK_ELEMENTS.contains(" ${name} ") { return false }
+    if end == text.len() || is_spacing(text[end]) || text[end] == '>' { return true }
+    text[end] == '/' && end + 1 < text.len() && text[end + 1] == '>'
+}
+
+priv fn is_whole_tag(text: [u8]) -> bool {
+    let .Some(end) = scan_tag(text, 0) else { return false }
+    after_spacing(text, end, text.len()) == text.len()
+}
+
+priv fn html_ends_on(source: [u8], range: Range, ending: HtmlEnding) -> bool {
+    let text = source[range.start..range.end]
+    match ending {
+        .VerbatimElement => has_verbatim_closing(text),
+        .Comment => after_terminator(text, 0, b"-->").is_some(),
+        .Instruction => after_terminator(text, 0, b"?>").is_some(),
+        .Declaration => after_terminator(text, 0, b">").is_some(),
+        .CharacterData => after_terminator(text, 0, b"]]>").is_some(),
+        .BlankLine => false,
+    }
+}
+
+priv fn has_verbatim_closing(text: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 2 < text.len() {
+        if text[at] == '<' && text[at + 1] == '/' {
+            let end = name_end(text, at + 2)
+            if end < text.len() && text[end] == '>' && is_verbatim_name(text[at + 2..end]) { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn name_end(text: [u8], from: u64) -> u64 {
+    if from >= text.len() || !std.text.is_ascii_alpha(text[from]) { return from }
+    let offset = from
+    while offset < text.len() && (std.text.is_ascii_alnum(text[offset]) || text[offset] == '-') {
+        offset += 1
+    }
+    offset
+}
+
+priv fn scan_inline_html(text: [u8], at: u64) -> Option<u64> {
+    if at + 1 >= text.len() { return .None }
+    let rest = text[at..]
+    if rest.starts_with(b"<!-->") { return .Some(at + 5) }
+    if rest.starts_with(b"<!--->") { return .Some(at + 6) }
+    if rest.starts_with(b"<!--") { return after_terminator(text, at + 4, b"-->") }
+    if rest.starts_with(b"<?") { return after_terminator(text, at + 2, b"?>") }
+    if rest.starts_with(b"<![CDATA[") { return after_terminator(text, at + 9, b"]]>") }
+    if rest.starts_with(b"<!") && at + 2 < text.len() && std.text.is_ascii_alpha(text[at + 2]) {
+        return after_terminator(text, at + 2, b">")
+    }
+    scan_tag(text, at)
+}
+
+priv fn after_terminator(text: [u8], from: u64, terminator: [u8]) -> Option<u64> {
+    let offset = from
+    while offset + terminator.len() <= text.len() {
+        if text[offset..].starts_with(terminator) { return .Some(offset + terminator.len()) }
+        offset += 1
+    }
+    .None
+}
+
+priv fn scan_tag(text: [u8], at: u64) -> Option<u64> {
+    if at + 1 < text.len() && text[at + 1] == '/' { scan_closing_tag(text, at) } else { scan_opening_tag(text, at) }
+}
+
+priv fn scan_closing_tag(text: [u8], at: u64) -> Option<u64> {
+    let end = name_end(text, at + 2)
+    if end == at + 2 { return .None }
+    let offset = after_whitespace(text, end)
+    if offset < text.len() && text[offset] == '>' { .Some(offset + 1) } else { .None }
+}
+
+priv fn scan_opening_tag(text: [u8], at: u64) -> Option<u64> {
+    let offset = name_end(text, at + 1)
+    if offset == at + 1 { return .None }
+    while true {
+        let attribute = after_whitespace(text, offset)
+        if attribute >= text.len() { return .None }
+        if text[attribute] == '>' { return .Some(attribute + 1) }
+        if text[attribute] == '/' {
+            let closed = attribute + 1 < text.len() && text[attribute + 1] == '>'
+            return if closed { .Some(attribute + 2) } else { .None }
+        }
+        if attribute == offset { return .None }
+        let .Some(end) = scan_attribute(text, attribute) else { return .None }
+        offset = end
+    }
+    .None
+}
+
+priv fn scan_attribute(text: [u8], at: u64) -> Option<u64> {
+    let first = text[at]
+    if !std.text.is_ascii_alpha(first) && first != '_' && first != ':' { return .None }
+    let offset = at + 1
+    while offset < text.len() && is_attribute_name_byte(text[offset]) {
+        offset += 1
+    }
+    let equals = after_whitespace(text, offset)
+    if equals >= text.len() || text[equals] != '=' { return .Some(offset) }
+    scan_attribute_value(text, after_whitespace(text, equals + 1))
+}
+
+priv fn is_attribute_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '.' || byte == ':' || byte == '-'
+}
+
+priv fn scan_attribute_value(text: [u8], at: u64) -> Option<u64> {
+    if at >= text.len() { return .None }
+    let quote = text[at]
+    if quote == '"' || quote == '\'' {
+        let end = at + 1
+        while end < text.len() && text[end] != quote {
+            end += 1
+        }
+        return if end < text.len() { .Some(end + 1) } else { .None }
+    }
+    let end = at
+    while end < text.len() && !is_whitespace(text[end]) && !is_unquoted_value_stop(text[end]) {
+        end += 1
+    }
+    if end > at { .Some(end) } else { .None }
+}
+
+priv fn is_unquoted_value_stop(byte: u8) -> bool {
+    byte == '"' || byte == '\'' || byte == '=' || byte == '<' || byte == '>' || byte == '`'
+}
+
+priv fn after_whitespace(text: [u8], from: u64) -> u64 {
+    let offset = from
+    while offset < text.len() && is_whitespace(text[offset]) {
+        offset += 1
+    }
+    offset
+}

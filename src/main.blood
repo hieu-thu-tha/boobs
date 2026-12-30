@@ -1,0 +1,135 @@
+namespace boobs
+
+fn shell(app: App, mut surface: ui.app.Shell<Window, Msg>) {
+    surface.window(.Main, "BOOBS", app.window.w, app.window.h)
+    surface.on_close(.Quit)
+    surface.on_quit(.Quit)
+    surface.on_change { info => .Resize(info) }
+    surface.every("drain", std.time.millis(32), .Tick)
+}
+
+@derive(Copy, Eq)
+pub enum Entry { Interactive, Verification, Measurement }
+
+pub layer RunServices = {
+    std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live } {
+        run(.Interactive)
+    }
+}
+
+pub fn run(entry: Entry) -> u8
+    needs { RunServices, ui.WindowHost, ui.desktop.Host }
+{
+    let prefs = boobs.settings.load()
+    let app = App { prefs: move prefs }
+    app.url = app.prefs.server.clone()
+
+    let root = std.sys.Env.arg(0) ?? app.prefs.root.clone()
+    if !root.is_empty() { open_project(mut app, root) }
+
+    let probe = NativeCheck {}
+    if entry == .Verification && !prepare_verification(mut app, root) { return 3 }
+
+    let normal = std.sync.Channel.new<opencode.Request>(128)
+    let priority = std.sync.Channel.new<opencode.Request>(16)
+    let subscriptions = std.sync.Channel.new<opencode.Connection>(4)
+    let events = std.sync.Channel.new<opencode.Event>(1024)
+
+    let disk_jobs = std.sync.Channel.new<boobs.workspace.Request>(32)
+    let files = std.sync.Channel.new<boobs.workspace.Event>(64)
+
+    let gaze_jobs = std.sync.Channel.new<boobs.gaze.Command>(16)
+    let points = std.sync.Channel.new<boobs.gaze.Event>(32)
+
+    defer std.sync.Channel.release(move normal)
+    defer std.sync.Channel.release(move priority)
+    defer std.sync.Channel.release(move subscriptions)
+    defer std.sync.Channel.release(move events)
+    defer std.sync.Channel.release(move disk_jobs)
+    defer std.sync.Channel.release(move files)
+    defer std.sync.Channel.release(move gaze_jobs)
+    defer std.sync.Channel.release(move points)
+
+    let opened = false
+    provide { std.sys.Env.Snapshot } {
+        scope {
+            let api = fork { opencode.requests(normal, events) }
+            let stops = fork { opencode.requests(priority, events) }
+            let stream = fork { opencode.stream(subscriptions, events) }
+            let fs = fork { boobs.workspace.worker(disk_jobs, files) }
+            let gaze = fork { boobs.gaze.worker(gaze_jobs, points) }
+
+            let runner = ui.app.Runner.open<Window, Msg>()
+            runner.set_quit_policy(.Ask)
+
+            while runner.next(mut app, shell, draw, { mut state, move msg, mut commands =>
+                update(mut state, move msg, mut commands)
+            }) {
+                if !runner.is_open(.Main) { break }
+                app.host = runner.window_handle(.Main)
+                if !opened {
+                    let _ = ui.WindowHost.set_min_size(app.host, 920.0, 620.0)
+                    opened = true
+                }
+
+                let changed = drain_events(mut app, events, files, points) { runner.now_ns() }
+                if entry == .Verification && check_frame(mut app, mut probe) { break }
+                if entry == .Measurement && measure_frame(app.ticks, mut probe) { break }
+
+                dispatch_session_effects(mut app, subscriptions)
+                send_agent_requests(mut app, normal, priority)
+                send_file_jobs(mut app, disk_jobs)
+                send_camera_commands(mut app, gaze_jobs)
+
+                if reconcile_frame(mut app, changed) { runner.invalidate_all() }
+            }
+
+            runner.close()
+            std.sync.Channel.close(normal)
+            std.sync.Channel.close(priority)
+            std.sync.Channel.close(subscriptions)
+            std.sync.Channel.close(events)
+            std.sync.Channel.close(disk_jobs)
+            std.sync.Channel.close(files)
+            std.sync.Channel.close(gaze_jobs)
+            std.sync.Channel.close(points)
+
+            std.tasks.Task.cancel(move api)
+            std.tasks.Task.cancel(move stops)
+            std.tasks.Task.cancel(move stream)
+            std.tasks.Task.cancel(move gaze)
+            std.tasks.Task.join_ok(move fs)
+        }
+    }
+
+    if entry == .Verification && !probe.passed { return 4u8 }
+    if opened { 0u8 } else { 2u8 }
+}
+
+priv fn prepare_verification(mut app: App, root: str) -> bool
+    needs { std.sys.Stdio }
+{
+    let data = std.sys.Stdio.read_all_bytes(8192) ?? return false
+    let link = data.to_str() ?? return false
+    if !link.starts_with("http://127.0.0.1:") || !link.contains("/auth/connect/") {
+        return false
+    }
+    boobs.sync.attach(mut app.agent, link.trim(), "")
+    disk(mut app, .Read, std.path.join(root, "hello.blood"))
+    true
+}
+
+priv fn measure_frame(ticks: u64, mut probe: NativeCheck) -> bool
+    needs { std.sys.Stdio }
+{
+    if ticks == 1 && !probe.passed {
+        std.sys.Stdio.eprintln("FIRST_TURN")
+        probe.passed = true
+    }
+    ticks >= 100
+}

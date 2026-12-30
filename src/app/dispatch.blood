@@ -1,0 +1,35 @@
+namespace boobs
+
+priv fn send_agent_requests(
+    mut app: App,
+    normal: std.sync.Channel<opencode.Request>,
+    priority: std.sync.Channel<opencode.Request>
+) {
+    // Keep scanning after a failed send: Stop has independent capacity.
+    let retry: Vec<opencode.Request> = []
+    for request in app.agent.requests {
+        let sent = if request.action == .Interrupt {
+            priority.try_send(request.clone())
+        } else {
+            normal.try_send(request.clone())
+        }
+        if sent.is_err() { retry.push(request.clone()) }
+    }
+    app.agent.requests = move retry
+}
+
+priv fn send_file_jobs(mut app: App, disk_jobs: std.sync.Channel<boobs.workspace.Request>) {
+    let outstanding: Vec<boobs.workspace.Request> = []
+    for job in app.work {
+        if disk_jobs.try_send(job.clone()).is_err() { outstanding.push(job.clone()) }
+    }
+    app.work = move outstanding
+}
+
+priv fn send_camera_commands(mut app: App, gaze_jobs: std.sync.Channel<boobs.gaze.Command>) {
+    let commands: Vec<boobs.gaze.Command> = []
+    for command in app.camera {
+        if gaze_jobs.try_send(command).is_err() { commands.push(command) }
+    }
+    app.camera = move commands
+}

@@ -1,0 +1,68 @@
+namespace documents
+
+priv const FIVE_MEGABYTES: u64 = 5242880
+priv const FIFTY_MEGABYTES: u64 = 52428800
+priv const LINE: str = "Uma linha de texto comum, com ação e acentuação.\n"
+
+priv fn text_of_size(size: u64) -> str { std.text.repeat(LINE, size / LINE.len()) }
+
+priv fn letter_in_the_middle(document: Document) -> Edit {
+    let middle = character_start_at(document.text, document.text.len() / 2)
+    Edit { base: document.revision, replacements: [Replacement { start: middle, end: middle, text: "a" }] }
+}
+
+priv fn type_in_the_middle(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let document = opened(text_of_size(size))
+    let typed: u64 = 0
+    while b.step() {
+        let edit = letter_in_the_middle(document)
+        let applied: Option<Edit> = try document.apply(ANA, edit)
+        if applied.is_some() { typed += 1 }
+    }
+    typed
+}
+
+priv fn open_text(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let content = text_of_size(size)
+    let lines: u64 = 0
+    while b.step() { lines = Text.new(content).line_count() }
+    lines
+}
+
+pub fn bench_type_one_character_in_the_middle_of_5_mb(mut b: std.perf.Bencher) -> u64 {
+    type_in_the_middle(mut b, FIVE_MEGABYTES)
+}
+
+pub fn bench_type_one_character_in_the_middle_of_50_mb(mut b: std.perf.Bencher) -> u64 {
+    type_in_the_middle(mut b, FIFTY_MEGABYTES)
+}
+
+pub fn bench_open_5_mb(mut b: std.perf.Bencher) -> u64 { open_text(mut b, FIVE_MEGABYTES) }
+
+pub fn bench_open_50_mb(mut b: std.perf.Bencher) -> u64 { open_text(mut b, FIFTY_MEGABYTES) }
+
+pub fn bench_find_the_line_in_the_middle_of_50_mb(mut b: std.perf.Bencher) -> u64 {
+    let text = Text.new(text_of_size(FIFTY_MEGABYTES))
+    let middle = Position { offset: character_start_at(text, text.len() / 2) }
+    let line: u64 = 0
+    while b.step() { line = text.line_column(middle).line }
+    line
+}
+
+pub fn bench_reload_5_mb_with_one_changed_line(mut b: std.perf.Bencher) -> u64 {
+    let old = text_of_size(FIVE_MEGABYTES)
+    let new = replaced_in(old, [Replacement { start: 2600, end: 2600, text: "novo" }])
+    let count: u64 = 0
+    while b.step() { count = differences(old, new).len() }
+    count
+}
+
+pub fn bench_save_snapshot_of_50_mb(mut b: std.perf.Bencher) -> u64 {
+    let document = opened(text_of_size(FIFTY_MEGABYTES))
+    let taken: u64 = 0
+    while b.step() {
+        let snapshot: Option<Snapshot> = try document.snapshot()
+        if snapshot.is_some() { taken += 1 }
+    }
+    taken
+}

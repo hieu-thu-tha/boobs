@@ -1,0 +1,327 @@
+namespace boobs.sync
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Queued, Running, Stopping, Interrupted, Failed, Completed, Stale }
+
+pub struct Message {
+    pub id: str
+    pub part: u64
+    pub role: str
+    pub body: boobs.transcript.Body
+    pub live: bool = false
+}
+
+pub struct Session {
+    pub id: opencode.SessionId
+    pub title: str
+    pub archived: bool = false
+    pub phase: Phase = .Idle
+    pub draft: str = ""
+    pub sent: str = ""
+    pub usage: str = ""
+    pub model: str = ""
+    pub messages: Vec<Message> = []
+    pub pending: Vec<opencode.Event> = []
+    pub history: Vec<Message> = []
+    pub cursor: str = ""
+    pub fetching: bool = false
+    pub opened: bool = false
+    pub seq: u64 = 0
+    pub recent_ids: Vec<str> = []
+    pub follow: bool = true
+    pub offset: u64 = 0
+}
+
+pub struct State {
+    pub connection: opencode.Connection = opencode.Connection {}
+    pub directory: str = ""
+    pub online: bool = false
+    pub status: str = "Offline"
+    pub sessions: Vec<Session> = []
+    pub selected: u64 = 0
+    pub requests: Vec<opencode.Request> = []
+    pub subscribe: bool = false
+    pub models: Vec<str> = []
+    pub model: str = ""
+    pub refresh_diff: bool = false
+    pub retry: u64 = 0
+    pub attempts: u64 = 0
+    pub error: str = ""
+    pub cursor: str = ""
+}
+
+pub fn busy(s: Session) -> bool {
+    s.phase == .Running || s.phase == .Queued || s.phase == .Stopping
+}
+
+pub fn label(s: Session) -> str {
+    if !s.pending.is_empty() { return "Needs input" }
+    match s.phase {
+        .Idle => "Idle", .Running => "Running", .Queued => "Queued",
+        .Stopping => "Stopping", .Interrupted => "Interrupted", .Failed => "Failed",
+        .Completed => "Completed", .Stale => "Disconnected"
+    }
+}
+
+pub fn lookup(s: State, id: opencode.SessionId) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn request(mut s: State, action: opencode.Action, id: opencode.SessionId = opencode.SessionId {},
+    text: str = "", rid: str = "", cursor: str = "") {
+    if !s.online && action != .Attach { s.error = "Connect to OpenCode first."; return }
+    s.requests.push(opencode.Request {
+        connection: s.connection.clone(), action, session: id.clone(), directory: s.directory.clone(),
+        text: text.clone(), request_id: rid.clone(), cursor: cursor.clone(), model: s.model.clone()
+    })
+}
+
+pub fn attach(mut s: State, url: str, password: str) {
+    let generation = s.connection.generation + 1
+    let root = s.directory.clone()
+    s = State { directory: move root, status: "Connecting", connection: opencode.Connection {
+        base: url.trim(), password: password.clone(), generation
+    } }
+    request(mut s, .Attach)
+    s.connection.base = ""
+    s.connection.password = ""
+}
+
+fn initial(mut s: State) {
+    if s.directory.is_empty() { return }
+    request(mut s, .Sessions)
+    request(mut s, .Active)
+    request(mut s, .Models)
+}
+
+pub fn project(mut s: State, path: str) {
+    if path == s.directory { return }
+    s.directory = path.clone()
+    s.sessions.clear()
+    s.models.clear()
+    s.model = ""
+    s.cursor = ""
+    s.selected = 0
+    if s.online {
+        s.connection.generation += 1
+        s.online = false
+        s.subscribe = true
+        s.status = "Connecting"
+    }
+}
+
+pub fn history(mut s: State, i: u64, older: bool = false) {
+    if !s.online || i >= s.sessions.len() || s.sessions[i].fetching { return }
+    let id = s.sessions[i].id.clone()
+    let cursor = if older { s.sessions[i].cursor.clone() } else { "" }
+    s.sessions[i].opened = true
+    s.sessions[i].fetching = true
+    s.sessions[i].history.clear()
+    request(mut s, .Messages, id, "", "", cursor)
+    if !older {
+        request(mut s, .Permissions, id)
+        request(mut s, .Forms, id)
+    }
+}
+
+pub fn select_session(mut s: State, i: u64) {
+    if i >= s.sessions.len() { return }
+    s.selected = i
+    if !s.sessions[i].opened { history(mut s, i) }
+}
+
+pub fn send(mut s: State) {
+    let i = s.selected
+    if i >= s.sessions.len() || !s.online || s.sessions[i].archived { return }
+    let prompt = s.sessions[i].draft.trim()
+    if prompt.is_empty() || !s.sessions[i].sent.is_empty() { return }
+    let id = s.sessions[i].id.clone()
+    request(mut s, .Prompt, id, prompt)
+    s.sessions[i].sent = prompt.clone()
+    s.sessions[i].draft = ""
+    s.sessions[i].follow = true
+    s.sessions[i].phase = .Queued
+}
+
+pub fn stop(mut s: State, id: opencode.SessionId) {
+    let .Some(i) = lookup(s, id) else { return }
+    if !s.online || !busy(s.sessions[i]) || s.sessions[i].phase == .Stopping { return }
+    s.sessions[i].phase = .Stopping
+    request(mut s, .Interrupt, id)
+}
+
+fn message_index(items: Vec<Message>, id: str, part: u64) -> Option<u64> {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if items[i].id == id && items[i].part == part { return .Some(i) }
+    }
+    .None
+}
+
+fn message(e: opencode.Event, role: str, live: bool = false) -> Message {
+    Message { id: e.message_id.clone(), part: e.part, role: role.clone(),
+        body: boobs.transcript.parse(e.text), live }
+}
+
+fn merge_history(mut tab: Session, cursor: str) {
+    // Keep records outside this page. A shorter snapshot cannot erase a live suffix.
+    let page = std.mem.take(mut tab.history)
+    let merged: Vec<Message> = []
+    for entry in page {
+        if message_index(tab.messages, entry.id, entry.part) is .Some(i) {
+            if !tab.messages[i].live || boobs.transcript.source(entry.body).len() >= boobs.transcript.source(tab.messages[i].body).len() {
+                tab.messages[i] = entry.clone()
+            }
+        } else { merged.push(entry.clone()) }
+    }
+    if !merged.is_empty() {
+        let previous = std.mem.take(mut tab.messages)
+        for row in previous { merged.push(row.clone()) }
+        tab.messages = move merged
+    }
+    tab.cursor = cursor.clone()
+    tab.fetching = false
+}
+
+fn event(mut tab: Session, e: opencode.Event) {
+    if !e.event_id.is_empty() {
+        if tab.recent_ids.contains(e.event_id) { return }
+        if tab.recent_ids.len() >= 512 { tab.recent_ids = tab.recent_ids.slice(128, 512) }
+        tab.recent_ids.push(e.event_id.clone())
+    }
+    if e.seq > 0 {
+        if e.seq <= tab.seq { return }
+        tab.seq = e.seq
+    }
+    match e.kind {
+        .Active | .Started => {
+            if tab.phase != .Stopping { tab.phase = .Running }
+            if e.kind == .Started { tab.usage = "" }
+        }
+        .Interrupted => tab.phase = .Interrupted
+        .Failed => tab.phase = .Failed
+        .Succeeded => tab.phase = .Completed
+        .Usage => tab.usage = e.text.clone()
+        .Permission | .Form => {
+            for p in tab.pending { if p.request_id == e.request_id { return } }
+            tab.pending.push(e.clone())
+        }
+        .Message => tab.history.push(message(e, e.role))
+        .ToolCalled | .ToolSuccess | .ToolFailed => {
+            let tool = message(e, "tool")
+            if message_index(tab.messages, e.message_id, e.part) is .Some(i) {
+                tab.messages[i] = move tool
+            } else { tab.messages.push(move tool) }
+        }
+        .Delta => {
+            if message_index(tab.messages, e.message_id, e.part) is .Some(i) {
+                boobs.transcript.append(mut tab.messages[i].body, e.text)
+                tab.messages[i].live = true
+            } else { tab.messages.push(message(e, "assistant", true)) }
+        }
+        .Reply => match e.action {
+            .Messages => merge_history(mut tab, e.cursor)
+            .Prompt => tab.sent = ""
+            .Allow | .Reject | .Answer => {
+                let pending: Vec<opencode.Event> = []
+                for p in tab.pending {
+                    if p.request_id != e.request_id { pending.push(p.clone()) }
+                }
+                tab.pending = move pending
+            }
+            .Archive => tab.archived = true
+            .Restore => tab.archived = false
+            .Interrupt => if e.status == 0 && tab.phase == .Stopping { tab.phase = .Idle }
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+fn disconnected(mut s: State, retry: bool, jitter: u64) {
+    s.online = false
+    s.status = "Disconnected"
+    for i in 0..s.sessions.len() {
+        s.sessions[i].fetching = false
+        if busy(s.sessions[i]) { s.sessions[i].phase = .Stale }
+    }
+    s.connection.generation += 1
+    if retry && s.attempts < 6 {
+        s.retry = (12u64 << s.attempts) + jitter % 11
+        s.attempts += 1
+    }
+}
+
+pub fn receive(mut s: State, e: opencode.Event, jitter: u64 = 0) {
+    if e.generation != s.connection.generation { return }
+    match e.kind {
+        .Connected => {
+            s.online = true
+            s.status = "Connected"
+            s.attempts = 0
+            s.retry = 0
+            s.error = ""
+            s.models.clear()
+            initial(mut s)
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].opened { history(mut s, i) }
+            }
+        }
+        .Disconnected => disconnected(mut s, e.status != 401, jitter)
+        .Error => {
+            s.error = e.text.clone()
+            if e.action == .Attach || e.status == 401 { disconnected(mut s, false, jitter) }
+            if lookup(s, e.session) is .Some(i) {
+                if e.action == .Messages { s.sessions[i].fetching = false }
+                if e.action == .Prompt {
+                    if s.sessions[i].draft.is_empty() { s.sessions[i].draft = s.sessions[i].sent.clone() }
+                    s.sessions[i].sent = ""
+                    s.sessions[i].phase = .Stale
+                }
+                if e.action == .Interrupt && s.sessions[i].phase == .Stopping {
+                    s.sessions[i].phase = .Running
+                }
+            }
+        }
+        .Model => {
+            if !s.models.contains(e.model) { s.models.push(e.model.clone()) }
+        }
+        .Session => {
+            let ix = lookup(s, e.session) ?? s.sessions.len()
+            if ix == s.sessions.len() {
+                s.sessions.push(Session { id: e.session.clone(), title: e.text.clone() })
+            }
+            s.sessions[ix].title = e.text.clone()
+            s.sessions[ix].archived = e.archived
+            if !busy(s.sessions[ix]) {
+                match e.outcome {
+                    "interrupted" => s.sessions[ix].phase = .Interrupted
+                    "failed" => s.sessions[ix].phase = .Failed
+                    "succeeded" => s.sessions[ix].phase = .Completed
+                    _ => ()
+                }
+            }
+            if !e.model.is_empty() { s.sessions[ix].model = e.model.clone() }
+            if e.action == .Create || s.sessions.len() == 1 { select_session(mut s, ix) }
+        }
+        .Reply if e.action == .Attach => {
+            if e.connection is .Some(c) { s.connection = c.clone(); s.subscribe = true }
+        }
+        .Reply if e.action == .Sessions => s.cursor = e.cursor.clone()
+        _ => {
+            let .Some(i) = lookup(s, e.session) else { return }
+            event(mut s.sessions[i], e)
+            if e.kind == .ToolSuccess || e.kind == .ToolFailed { s.refresh_diff = true }
+            if e.kind == .Interrupted || e.kind == .Failed || e.kind == .Succeeded ||
+                (e.kind == .Reply && e.action == .Interrupt && e.status == 0) {
+                s.refresh_diff = true
+                history(mut s, i)
+                if e.kind == .Failed { s.error = e.text.clone() }
+            }
+        }
+    }
+}

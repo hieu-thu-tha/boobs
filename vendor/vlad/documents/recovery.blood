@@ -1,0 +1,70 @@
+namespace documents
+
+priv const RECORD_HEADER: str = "vlad-recovery-1\n"
+priv const DIGEST_LENGTH: u64 = 32
+
+@derive(Copy, Eq) priv enum KnownDisk { Unknown, Seen { fingerprint: Fingerprint } }
+
+pub struct RecoveryRecord { priv file: FileText, priv disk: KnownDisk }
+
+@derive(Copy, Eq, Show) pub struct DamagedRecord {}
+
+pub fn Document.recovery_record(document: Document) -> RecoveryRecord {
+    let disk = match document.disk {
+        .Some(fingerprint) if document.conflict.is_none() => KnownDisk.Seen(fingerprint),
+        .Some(_) | .None => KnownDisk.Unknown,
+    }
+    RecoveryRecord { file: file_of(document), disk }
+}
+
+pub fn Document.recover(record: RecoveryRecord, move disk: Option<FileText>) -> Document {
+    let document = document_holding(record.file)
+    let .Some(theirs) = disk else { return document }
+    let fingerprint = fingerprint_of(theirs)
+    if record.disk == .Seen(fingerprint) && record.file != theirs {
+        document.disk = .Some(fingerprint)
+        return document
+    }
+    let _ = document.record_disk_change(theirs)
+    document
+}
+
+pub fn RecoveryRecord.to_bytes(record: RecoveryRecord) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(RECORD_HEADER)
+    match record.disk {
+        .Unknown => bytes.push_byte(0),
+        .Seen(fingerprint) => {
+            bytes.push_byte(1)
+            bytes.push_bytes(fingerprint.digest)
+        }
+    }
+    bytes.push_bytes(record.file.to_bytes())
+    bytes.push_bytes(std.hash.blake3(bytes.view_of()))
+    bytes.into_vec()
+}
+
+pub fn RecoveryRecord.from_bytes(bytes: [u8]) -> RecoveryRecord fails { DamagedRecord } {
+    let header = RECORD_HEADER.len()
+    if bytes.len() < header + 1 + DIGEST_LENGTH { fail DamagedRecord {} }
+    let body = bytes[0..bytes.len() - DIGEST_LENGTH]
+    if !std.bytes.eq(std.hash.blake3(body), bytes[body.len()..bytes.len()]) { fail DamagedRecord {} }
+    if !std.bytes.eq(body[0..header], RECORD_HEADER) { fail DamagedRecord {} }
+    let disk = recorded_disk(body[header..body.len()])?
+    let start = header + match disk {
+        .Unknown => 1,
+        .Seen(_) => 1 + DIGEST_LENGTH,
+    }
+    let file = FileText.from_bytes(body[start..body.len()]) catch {
+        NotText { .. } => fail DamagedRecord {}
+    }
+    RecoveryRecord { file, disk }
+}
+
+priv fn recorded_disk(bytes: [u8]) -> KnownDisk fails { DamagedRecord } {
+    if bytes[0] == 0 { return .Unknown }
+    if bytes[0] != 1 || bytes.len() < 1 + DIGEST_LENGTH { fail DamagedRecord {} }
+    let digest: [u8; 32] = [0; 32]
+    for index in 0..DIGEST_LENGTH { digest[index] = bytes[index + 1] }
+    .Seen(Fingerprint { digest })
+}

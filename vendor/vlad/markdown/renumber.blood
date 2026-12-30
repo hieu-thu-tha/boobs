@@ -1,0 +1,31 @@
+namespace markdown
+
+priv fn renumber_after(mut lines: Vec<str>, index: u64) {
+    let item = line_prefix(lines[index])
+    let .Some(marker) = item.marker else { return }
+    let .Some(number) = number_of(marker) else { return }
+    let columns = columns_before_content(item)
+    let next = number
+    for below in index + 1..lines.len() {
+        if is_blank_text(lines[below]) { continue }
+        let candidate = line_prefix(lines[below])
+        if quote_depth(candidate) != quote_depth(item) { return }
+        let candidate_columns = columns_before_content(candidate)
+        if candidate_columns > columns { continue }
+        if candidate_columns < columns { return }
+        let .Some(found) = candidate.marker else { return }
+        let .Some(current) = number_of(found) else { return }
+        next += 1
+        if current == next { return }
+        lines[below] = with_number(lines[below], candidate, next)
+    }
+}
+
+priv fn with_number(line: str, prefix: LinePrefix, number: u64) -> str {
+    let .Some(marker) = prefix.marker else { return line.clone() }
+    let start = prefix.quote.len() + prefix.indentation.len()
+    let numbered = line[..start].clone()
+    numbered.push(numbered_bullet(marker, number))
+    numbered.push(line[start + marker.bullet.len()..])
+    numbered
+}

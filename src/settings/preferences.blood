@@ -1,0 +1,86 @@
+namespace boobs.settings
+
+/// Disk-safe preferences only. A device number is not permission to start it.
+@derive(Eq, std.Json)
+pub struct Preferences {
+    pub root: str = ""
+    pub recent: Vec<str> = []
+    pub rail: bool = true
+    pub pane: u64 = 420
+    pub font: u64 = 14
+    pub server: str = ""
+    pub device: u64 = 0
+    pub theme: str = "dark"
+}
+
+@derive(std.Json)
+priv struct Document {
+    version: u64
+    prefs: Preferences
+}
+
+priv const SCHEMA: u64 = 1
+priv const MAX_SETTINGS: u64 = 131072
+
+priv fn absolute(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path) && !path.contains("\x00")
+}
+
+priv fn directory() -> Option<str> needs { std.sys.Env } {
+    let base = std.sys.config_dir()?
+    if !absolute(base) { return .None }
+    .Some(std.path.join_in(std.path.host_flavor(), base, "boobs"))
+}
+
+// Require an exact base spelling. URL parsing alone normalizes away dot
+// segments and credentials with empty values; never persist the original URL.
+priv fn server_base(raw: str) -> str {
+    if raw.is_empty() || raw.len() > 64 { return "" }
+    let url = std.url.parse(raw) ?? return ""
+    if url.host != "127.0.0.1" && url.host != "localhost" && url.host != "[::1]" { return "" }
+    let port = url.port ?? 80
+    if url.scheme != "http" || port == 0 { return "" }
+    let base = "http://${url.host}:$port"
+    if raw == base || raw == "$base/" { base } else { "" }
+}
+
+priv fn checked(prefs: Preferences) -> Preferences {
+    let clean = Preferences { rail: prefs.rail, server: server_base(prefs.server) }
+    if absolute(prefs.root) { clean.root = prefs.root.clone() }
+    for path in prefs.recent {
+        if absolute(path) && !clean.recent.contains(path) { clean.recent.push(path.clone()) }
+        if clean.recent.len() == 16 { break }
+    }
+    if prefs.pane >= 120 && prefs.pane <= 4096 { clean.pane = prefs.pane }
+    if prefs.font >= 8 && prefs.font <= 72 { clean.font = prefs.font }
+    if prefs.device <= 255 { clean.device = prefs.device }
+    if prefs.theme == "light" || prefs.theme == "system" { clean.theme = prefs.theme.clone() }
+    clean
+}
+
+priv fn read(path: str) -> Option<Preferences> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SETTINGS) ?? return .None
+    let doc = std.json.decode_bytes<Document>(bytes) ?? return .None
+    if doc.version != SCHEMA { return .None }
+    .Some(checked(doc.prefs))
+}
+
+pub fn load() -> Preferences needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = directory() else { return Preferences {} }
+    read(std.path.join_in(std.path.host_flavor(), dir, "settings.json")) ?? Preferences {}
+}
+
+/// Called serially by the workspace worker. Return a displayable error, or "".
+pub fn save(prefs: Preferences) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = directory() else { return "No settings directory available." }
+    let path = std.path.join_in(std.path.host_flavor(), dir, "settings.json")
+    let data = std.json.encode(Document { version: SCHEMA, prefs: checked(prefs) })
+    if data.len() > MAX_SETTINGS { return "Preferences are too large to save." }
+    std.sys.Fs.make_dir_all(dir) ?? return "Cannot create the settings directory."
+    let exists = std.sys.Fs.exists(path) ?? return "Cannot inspect settings.json."
+    if exists && read(path).is_none() {
+        return "Unsupported or damaged settings.json. Move it aside to save new settings."
+    }
+    std.sys.write_text(path, data) ?? return "Could not save settings.json."
+    ""
+}

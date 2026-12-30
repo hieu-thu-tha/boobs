@@ -1,0 +1,74 @@
+namespace markdown
+
+priv fn has_format(inline: Inline, format: Format) -> bool {
+    match inline.content {
+        .Strong { .. } => format == .Strong,
+        .Emphasis { .. } => format == .Emphasis,
+        .Strike { .. } => format == .Strike,
+        .Highlight { .. } => format == .Highlight,
+        .Code { .. } => format == .Code,
+        .Link { .. } => format == .Link,
+        _ => false,
+    }
+}
+
+priv fn inner_inlines(inline: Inline) -> Option<view Vec<Inline>> {
+    match inline.content {
+        .Emphasis { inlines } | .Strong { inlines } | .Strike { inlines } | .Highlight { inlines } | .Link { inlines, .. } | .Image { inlines, .. } => .Some(inlines),
+        _ => .None,
+    }
+}
+
+priv fn content_between_marks(inline: Inline) -> Range {
+    if inline.marks.is_empty() { return inline.range }
+    Range { start: inline.marks[0].end, end: inline.marks[1].start }
+}
+
+priv fn enclosing_marks(inlines: [Inline], range: Range, format: Format) -> Option<Vec<Range>> {
+    for inline in inlines {
+        if !encloses(inline.range, range) || is_beside(inline.range, range) { continue }
+        if inner_inlines(inline) is .Some(inner) && enclosing_marks(inner[..], range, format) is .Some(marks) { return .Some(marks) }
+        return if has_format(inline, format) { .Some(inline.marks.clone()) } else { .None }
+    }
+    .None
+}
+
+priv fn is_beside(inline: Range, range: Range) -> bool {
+    range.is_empty() && (inline.start == range.start || inline.end == range.start)
+}
+
+priv fn collect_marks_within(mut marks: Vec<Range>, inlines: [Inline], range: Range, format: Format) {
+    for inline in inlines {
+        if !overlaps(inline.range, range) { continue }
+        let is_removed = has_format(inline, format) && encloses(range, inline.range) && !inline.marks.is_empty()
+        if is_removed { marks.push(inline.marks[0]) }
+        if inner_inlines(inline) is .Some(inner) { collect_marks_within(mut marks, inner[..], range, format) }
+        if is_removed { marks.append_move(inline.marks[1..].to_vec()) }
+    }
+}
+
+priv fn fitted_range(inlines: [Inline], selected: Range) -> Range {
+    let fitted = selected
+    for inline in inlines {
+        if inline.range.end <= selected.start || inline.range.start >= selected.end { continue }
+        match inline.content {
+            .Text | .SoftBreak | .HardBreak => continue,
+            _ => {},
+        }
+        if inner_inlines(inline) is .Some(inner) && encloses(content_between_marks(inline), selected) { return fitted_range(inner[..], selected) }
+        fitted.start = std.num.min(fitted.start, inline.range.start)
+        fitted.end = std.num.max(fitted.end, inline.range.end)
+    }
+    fitted
+}
+
+priv fn is_within_literal(inlines: [Inline], position: u64) -> bool {
+    for inline in inlines {
+        if position <= inline.range.start || position >= inline.range.end { continue }
+        return match inline.content {
+            .Code { .. } | .Mathematics { .. } | .Html { .. } | .Autolink { .. } | .FootnoteReference { .. } | .Entity { .. } | .Emoji { .. } => true,
+            _ => if inner_inlines(inline) is .Some(inner) { is_within_literal(inner[..], position) } else { false },
+        }
+    }
+    false
+}

@@ -1,0 +1,136 @@
+namespace markdown
+
+pub type TableSize = u64 where self >= 1 && self <= 64
+
+@derive(Copy, Eq, Show)
+pub enum BulletMark { Dash, Asterisk, Plus }
+
+pub fn BulletMark.written(mark: BulletMark) -> str {
+    match mark {
+        .Dash => "-",
+        .Asterisk => "*",
+        .Plus => "+",
+    }
+}
+
+@derive(Eq, Show) pub enum BlockTemplate {
+    Heading { level: HeadingLevel }
+    BulletList { mark: BulletMark }
+    OrderedList
+    TaskList { mark: BulletMark }
+    Quote
+    Callout { kind: CalloutKind }
+    Code { language: str }
+    Mathematics
+    Flowchart
+    Sequence
+    Gantt { start: std.time.Date }
+    Details
+    Contents
+    Table { columns: TableSize, rows: TableSize }
+    Rule
+}
+
+pub fn insert_block(document: Document, requested: Selection, template: BlockTemplate) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = selection.range()
+    if is_within_verbatim(document, range.start) || is_within_verbatim(document, range.end) { return .None }
+    if table_at(document.blocks_at(range.start), range.start).is_some() { return .None }
+    let caret = caret_line(source, range)
+    let prefix = continuation_prefix(LinePrefix { rest: "", ..caret.prefix.clone() })
+    let written = template_text(template)
+    let lead = separation_above(source, caret)
+    let trail = separation_below(source, caret)
+    let insertion = Insertion {
+        before_caret: continued("${lead}${written.before_caret}", prefix),
+        after_caret: continued("${written.after_caret}${trail}", prefix),
+    }
+    .Some(insertion_edit(source, surrounding_spacing(source, caret), insertion))
+}
+
+priv fn surrounding_spacing(source: str, caret: CaretLine) -> Range {
+    let start = if is_blank_text(caret.prefix.rest) {
+        caret.replaced.start
+    } else {
+        before_spacing(source, caret.line.start, caret.replaced.start)
+    }
+    Range { start, end: after_spacing(source, caret.replaced.end, caret.line.end) }
+}
+
+priv fn separation_above(source: str, caret: CaretLine) -> str {
+    if !is_blank_text(caret.prefix.rest) { return "\n\n" }
+    if caret.prefix.marker.is_some() || caret.line.start == 0 { return "" }
+    let above = line_containing(source, caret.line.start - 1)
+    if has_text_in_quote(source, above, quote_depth(caret.prefix)) { "\n" } else { "" }
+}
+
+priv fn separation_below(source: str, caret: CaretLine) -> str {
+    if !is_blank_text(caret.after) { return "\n\n" }
+    if caret.line.next == caret.line.end { return "" }
+    let below = line_at(source, caret.line.next)
+    if has_text_in_quote(source, below, quote_depth(caret.prefix)) { "\n" } else { "" }
+}
+
+priv fn has_text_in_quote(source: str, line: Line, depth: u64) -> bool {
+    let prefix = line_prefix(source[line.start..line.end])
+    quote_depth(prefix) == depth && (prefix.marker.is_some() || !is_blank_text(prefix.rest))
+}
+
+priv fn continued(text: str, prefix: str) -> str {
+    let lines = std.text.split(text, "\n")
+    let written = lines[0].clone()
+    for index in 1..lines.len() {
+        let is_blank_between = lines[index].is_empty() && index + 1 < lines.len()
+        written.push("\n")
+        written.push(if is_blank_between { std.text.trim_end(prefix) } else { prefix })
+        written.push(lines[index])
+    }
+    written
+}
+
+priv fn template_text(template: BlockTemplate) -> Insertion {
+    match template {
+        .Heading { level } => ending_at_caret(heading_mark(level)),
+        .BulletList { mark } => ending_at_caret("${mark.written()} "),
+        .OrderedList => ending_at_caret("1. "),
+        .TaskList { mark } => ending_at_caret("${mark.written()} [ ] "),
+        .Quote => ending_at_caret("> "),
+        .Callout { kind } => ending_at_caret("> [!${callout_name(kind)}]\n> "),
+        .Code { language } => Insertion { before_caret: "```${language}\n", after_caret: "\n```" },
+        .Mathematics => Insertion { before_caret: "$$$$\n", after_caret: "\n$$$$" },
+        .Flowchart => diagram_template("flowchart TD\n    A --> B"),
+        .Sequence => diagram_template("sequenceDiagram\n    A->>B: request"),
+        .Gantt { start } => diagram_template("gantt\n    dateFormat YYYY-MM-DD\n    Task :${std.time.format_date(start)}, 3d"),
+        .Details => Insertion { before_caret: "<details>\n<summary>", after_caret: "</summary>\n\n</details>" },
+        .Contents => ending_at_caret("[TOC]\n\n"),
+        .Table { columns, rows } => table_template(columns, rows),
+        .Rule => ending_at_caret("---\n\n"),
+    }
+}
+
+priv fn diagram_template(body: str) -> Insertion { Insertion { before_caret: "```mermaid\n$body", after_caret: "\n```" } }
+
+priv fn ending_at_caret(text: str) -> Insertion {
+    Insertion { before_caret: text.clone(), after_caret: "" }
+}
+
+priv fn callout_name(kind: CalloutKind) -> str {
+    match kind {
+        .Note => "NOTE",
+        .Tip => "TIP",
+        .Important => "IMPORTANT",
+        .Warning => "WARNING",
+        .Caution => "CAUTION",
+    }
+}
+
+priv fn table_template(columns: u64, rows: u64) -> Insertion {
+    let header = empty_row(columns, 0)
+    let delimiter = "|${std.text.repeat("---|", columns)}"
+    let row = "\n|${std.text.repeat("  |", columns)}"
+    Insertion {
+        before_caret: header.before_caret.clone(),
+        after_caret: "${header.after_caret}\n${delimiter}${std.text.repeat(row, rows)}",
+    }
+}

@@ -1,0 +1,58 @@
+namespace boobs
+
+test "Stop bypasses full normal queue and keeps its session across a priority retry" {
+    let app = App { prefs: boobs.settings.Preferences {} }
+    let alpha = opencode.SessionId { value: "alpha" }
+    let beta = opencode.SessionId { value: "beta" }
+    app.agent.online = true
+    app.agent.sessions = [
+        boobs.sync.Session { id: alpha.clone(), title: "A", phase: .Running, opened: true },
+        boobs.sync.Session { id: beta.clone(), title: "B", phase: .Running, opened: true, draft: "draft" }
+    ]
+    let normal = std.sync.Channel.new<opencode.Request>(1)
+    let priority = std.sync.Channel.new<opencode.Request>(1)
+    defer std.sync.Channel.release(move normal)
+    defer std.sync.Channel.release(move priority)
+    let request = opencode.Request { connection: opencode.Connection {}, action: .Sessions }
+    assert normal.try_send(request.clone()).is_ok()
+    app.agent.requests.push(move request)
+    boobs.sync.stop(mut app.agent, beta)
+    boobs.sync.stop(mut app.agent, alpha)
+    send_agent_requests(mut app, normal, priority)
+    assert app.agent.requests.len() == 2
+    assert priority.len() == 1 && priority.recv()?.session.value == "beta"
+
+    boobs.sync.select_session(mut app.agent, 1)
+    assert reconcile_frame(mut app, false)
+    assert app.composer_id == "beta" && boobs.editor.contents(app.composer) == "draft"
+    assert !reconcile_frame(mut app, false)
+    send_agent_requests(mut app, normal, priority)
+    assert priority.len() == 1
+    let stop = priority.recv()?
+    assert stop.action == .Interrupt && stop.session.value == "alpha"
+    assert app.agent.requests.len() == 1 && app.agent.requests[0].action == .Sessions
+    assert normal.recv()?.action == .Sessions
+    send_agent_requests(mut app, normal, priority)
+    assert app.agent.requests.is_empty() && normal.len() == 1 && priority.len() == 0
+}
+
+test "disk and camera backpressure retain ordered jobs exactly once" {
+    let app = App { prefs: boobs.settings.Preferences {} }
+    let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+    let commands = std.sync.Channel.new<boobs.gaze.Command>(1)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move commands)
+    for i in 1..=3u64 {
+        disk(mut app, .Read, "file$i")
+        app.camera.push(boobs.gaze.Command { action: .Off, generation: i })
+    }
+    for i in 1..=3u64 {
+        send_file_jobs(mut app, jobs)
+        send_camera_commands(mut app, commands)
+        send_file_jobs(mut app, jobs)
+        send_camera_commands(mut app, commands)
+        assert app.work.len() == 3 - i && app.camera.len() == 3 - i
+        assert jobs.len() == 1 && jobs.recv()?.path == "file$i"
+        assert commands.len() == 1 && commands.recv()?.generation == i
+    }
+}

@@ -1,0 +1,172 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub enum Format { Strong, Emphasis, Strike, Highlight, Code, Link }
+
+priv struct Passage {
+    priv range: Range
+    priv enclosing_marks: Option<Vec<Range>>
+    priv inner_marks: Vec<Range>
+}
+
+pub fn toggle_format(document: Document, requested: Selection, format: Format) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = trimmed(source, selection.range())
+    if is_within_verbatim(document, range.start) || is_within_verbatim(document, range.end) { return .None }
+    if range.is_empty() { return toggle_at_caret(document, selection.head, format) }
+    let passages = passages_within(document, range, format)
+    if passages.is_empty() || (format == .Link && passages.len() > 1) { return .None }
+    let is_removal = are_all_formatted(passages)
+    let replacements: Vec<Replacement> = []
+    for passage in passages {
+        if passage.enclosing_marks is .Some(marks) {
+            if is_removal { push_removals(mut replacements, marks) }
+        } else {
+            push_wrapping(mut replacements, source, passage, format)
+        }
+    }
+    let chosen = if format == .Link && !is_removal {
+        Selection.caret(position_after(replacements, passages[0].range.end) - 1)
+    } else {
+        kept_selection(replacements, selection, range)
+    }
+    .Some(Edit { replacements: move replacements, selection: chosen })
+}
+
+pub fn paste_link(document: Document, requested: Selection, address: str) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let range = trimmed(source, selection.range())
+    if range.is_empty() || !is_address(address) || is_address(range.text(source)) { return .None }
+    if is_within_verbatim(document, range.start) || is_within_verbatim(document, range.end) { return .None }
+    let passages = passages_within(document, range, .Link)
+    if passages.len() != 1 || passages[0].enclosing_marks.is_some() { return .None }
+    let destination = if address.contains("(") || address.contains(")") { "<${address}>" } else { address.clone() }
+    let replacements: Vec<Replacement> = [insertion_at(passages[0].range.start, "[")]
+    push_removals(mut replacements, passages[0].inner_marks)
+    replacements.push(insertion_at(passages[0].range.end, "](${destination})"))
+    let caret = position_after(replacements, passages[0].range.end)
+    .Some(Edit { replacements: move replacements, selection: Selection.caret(caret) })
+}
+
+priv fn is_address(text: str) -> bool {
+    let scheme = scheme_length(text, 0)
+    let is_mail = text.starts_with("mailto:") && text.len() > 7
+    if !is_mail && (scheme == 0 || scheme >= text.len()) { return false }
+    for offset in 0..text.len() {
+        let byte = text.byte(offset)
+        if is_whitespace(byte) || byte == '<' || byte == '>' { return false }
+    }
+    true
+}
+
+priv fn kept_selection(replacements: [Replacement], selection: Selection, range: Range) -> Selection {
+    let start = position_after(replacements, range.start)
+    let end = position_before(replacements, range.end)
+    if selection.anchor <= selection.head { Selection { anchor: start, head: end } } else { Selection { anchor: end, head: start } }
+}
+
+priv fn passages_within(document: Document, range: Range, format: Format) -> Vec<Passage> {
+    let passages: Vec<Passage> = []
+    for run in text_runs(document, range) {
+        if run.inlines.is_empty() { continue }
+        let start = std.num.max(run.inlines[0].range.start, range.start)
+        let end = std.num.min(run.inlines[run.inlines.len() - 1].range.end, range.end)
+        if start >= end { continue }
+        let selected = trimmed(document.source(), Range { start, end })
+        if selected.is_empty() { continue }
+        let fitted = fitted_range(run.inlines, selected)
+        let inner_marks: Vec<Range> = []
+        collect_marks_within(mut inner_marks, run.inlines, fitted, format)
+        passages.push(Passage {
+            range: fitted,
+            enclosing_marks: enclosing_marks(run.inlines, fitted, format),
+            inner_marks: move inner_marks,
+        })
+    }
+    passages
+}
+
+priv fn are_all_formatted(passages: [Passage]) -> bool {
+    for passage in passages {
+        if passage.enclosing_marks.is_none() { return false }
+    }
+    true
+}
+
+priv fn push_removals(mut replacements: Vec<Replacement>, marks: [Range]) {
+    for mark in marks {
+        replacements.push(removal(mark))
+    }
+}
+
+priv fn push_wrapping(mut replacements: Vec<Replacement>, source: str, passage: Passage, format: Format) {
+    let marks = format_marks(format, passage.range.text(source))
+    replacements.push(insertion_at(passage.range.start, marks.before_caret))
+    push_removals(mut replacements, passage.inner_marks)
+    replacements.push(insertion_at(passage.range.end, marks.after_caret))
+}
+
+priv fn format_marks(format: Format, text: str) -> Insertion {
+    match format {
+        .Strong => Insertion { before_caret: "**", after_caret: "**" },
+        .Emphasis => Insertion { before_caret: "*", after_caret: "*" },
+        .Strike => Insertion { before_caret: "~~", after_caret: "~~" },
+        .Highlight => Insertion { before_caret: "==", after_caret: "==" },
+        .Link => Insertion { before_caret: "[", after_caret: "]()" },
+        .Code => {
+            let fence = std.text.repeat("`", longest_run(text, '`') + 1)
+            let padding = if text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+            Insertion { before_caret: "${fence}${padding}", after_caret: "${padding}${fence}" }
+        },
+    }
+}
+
+priv fn longest_run(text: str, byte: u8) -> u64 {
+    let longest: u64 = 0
+    let position: u64 = 0
+    while position < text.len() {
+        let end = run_end(text, position, text.len(), byte)
+        longest = std.num.max(longest, end - position)
+        position = end + 1
+    }
+    longest
+}
+
+priv fn toggle_at_caret(document: Document, caret: u64, format: Format) -> Option<Edit> {
+    let source = document.source()
+    let here = Range { start: caret, end: caret }
+    for run in text_runs(document, here) {
+        if enclosing_marks(run.inlines, here, format) is .Some(marks) {
+            let is_at_end = marks[1].start == caret
+            if is_at_end && format != .Link { return .Some(unchanged(Selection.caret(marks[marks.len() - 1].end))) }
+            let replacements: Vec<Replacement> = []
+            push_removals(mut replacements, marks)
+            let kept = position_after(replacements, caret)
+            return .Some(Edit { replacements: move replacements, selection: Selection.caret(kept) })
+        }
+        if is_within_literal(run.inlines, caret) { return .None }
+    }
+    let marks = format_marks(format, "")
+    if is_between_empty_marks(source, caret, format, marks) {
+        let pair = Range { start: caret - marks.before_caret.len(), end: caret + marks.after_caret.len() }
+        return .Some(Edit { replacements: [removal(pair)], selection: Selection.caret(pair.start) })
+    }
+    .Some(insertion_edit(source, here, marks))
+}
+
+priv fn is_between_empty_marks(source: str, caret: u64, format: Format, marks: Insertion) -> bool {
+    let opening = marks.before_caret.len()
+    if caret < opening || source.byte(caret - 1) != marks.before_caret.byte(0) || !source.matches_at(caret, marks.after_caret) { return false }
+    let character = marks.before_caret.byte(0)
+    let start = caret
+    while start > 0 && source.byte(start - 1) == character {
+        start -= 1
+    }
+    let length = caret - start
+    match format {
+        .Strong => length >= 2,
+        .Emphasis => length % 2 == 1,
+        .Strike | .Highlight | .Code | .Link => length == opening,
+    }
+}

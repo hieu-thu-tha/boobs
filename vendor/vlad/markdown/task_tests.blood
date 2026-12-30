@@ -1,0 +1,33 @@
+namespace markdown
+
+priv fn toggled(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_task(marked.document, marked.selection))
+}
+
+test "a task is completed and opened again" {
+    assert toggled("- [ ] a¦") == "- [x] a¦"
+    assert toggled("- [X] a¦") == "- [ ] a¦"
+}
+
+test "only the item of the caret changes" {
+    assert toggled("- [ ] a\n  - [ ] b¦\n- [ ] c") == "- [ ] a\n  - [x] b¦\n- [ ] c"
+    assert toggled("- [ ] a¦\n  - [ ] b") == "- [x] a¦\n  - [ ] b"
+}
+
+test "several tasks are completed together while one is open" {
+    assert toggled("- [x] «a\n- [ ] b»") == "- [x] «a\n- [x] b»"
+    assert toggled("- [x] «a\n- [x] b»") == "- [ ] «a\n- [ ] b»"
+}
+
+test "a plain item becomes a task" {
+    assert toggled("- a¦") == "- [ ] a¦"
+}
+
+test "text outside a list has no task" {
+    assert toggled("a¦") == "nothing happens"
+}
+
+test "the second line of an item belongs to its task" {
+    assert toggled("- [ ] a\n  b¦") == "- [x] a\n  b¦"
+}

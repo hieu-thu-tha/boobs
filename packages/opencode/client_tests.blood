@@ -1,0 +1,123 @@
+namespace opencode
+
+test "loopback only: reject ambiguous URLs, userinfo, wrong ports and credential paths" {
+    assert endpoint("http://localhost:9000/")?.base == "http://127.0.0.1:9000"
+    assert endpoint("http://[::1]:9000")?.base == "http://[::1]:9000"
+    for url in [
+        "https://127.0.0.1:9000", "http://127.0.0.1", "http://localhost:0", "http://[::1]:65536",
+        "http://127.0.0.1:1@remote", "http://localhost.example:1", "http://user@localhost:2",
+        "http://192.168.0.1:1234", "http://localhost:2/other", "http://localhost:2/auth/connect/",
+        "http://localhost:2/auth/connect/..", "http://localhost:2/auth/connect/a?b",
+        "http://localhost:2/auth/connect/x%2Fy", "http://localhost:2/auth/connect/a/b",
+        "http://localhost:2/auth/connect/a#b", "http://127.0.0.1:2\r\nHost: remote"
+    ] {
+        let invalid = try endpoint(url)
+        assert invalid.is_err()
+    }
+}
+
+test "only the validated origin receives auth; redemption is unauthenticated" {
+    let c = Connection { base: "http://localhost:5010/auth/connect/fixture", password: "ignored" }
+    let target = endpoint(c.base)?
+    let req = prepare(c, Call { path: target.redemption.clone() }, false)?
+    assert req.headers.get("authorization").is_none()
+    assert req.headers.get("Accept") == .Some("application/json")
+    let info_call = Call { path: "/api/info" }
+    let wrong = try prepare(c, info_call, false)
+    assert wrong.is_err()
+    c.base = target.base.clone()
+    let authenticated = prepare(c, info_call, false)?
+    assert authenticated.url == "http://127.0.0.1:5010/api/info"
+    assert authenticated.headers.get("authorization").is_some()
+    c.base = "http://remote:5010"
+    let remote = try prepare(c, info_call, false)
+    assert remote.is_err()
+    assert http_error(302).text.contains("redirect")
+}
+
+test "history reverses descending messages, keeps part ordinals, and hides reasoning" {
+    let body = r#"{"cursor":{"next":"older"},"data":[{"id":"new","type":"assistant","content":[{"type":"reasoning","text":"internal"},{"type":"text","text":"one"},{"type":"text","text":"two"}]},{"id":"old","type":"user","text":"question"}]}"#
+    let r = Request { action: .Messages, session: SessionId { value: "ses_fixture" }, connection: Connection { generation: 7 } }
+    let reply = response_event(r, .Reply)
+    let rows = decode_rows(r, document(body)?, mut reply)?
+    assert rows.len() == 3 && reply.cursor == "older"
+    assert rows[0].role == "user" && rows[0].message_id == "old"
+    assert rows[1].role == "assistant" && rows[1].message_id == "new" && rows[1].part == 1
+    assert rows[1].text == "one" && rows[2].text == "two" && rows[2].part == 2
+    assert rows[2].session == r.session && rows[2].generation == 7
+    let page = route(Request { cursor: "a&x=y", ..r })?
+    assert page.path.contains("cursor=") && !page.path.contains("&") && !page.path.contains("order=")
+}
+
+test "SSE: one byte at a time across UTF-8, CRLF, heartbeat, multiline data and unknown events" {
+    let wire = ": heartbeat\r\n\r\ndata: {\"type\":\"future\"}\r\n\r\ndata: {\"id\":\"ev1\",\"type\":\"session.text.delta\",\r\ndata: \"data\":{\"sessionID\":\"s\",\"assistantMessageID\":\"m\",\"ordinal\":3,\"delta\":\"đúng\"}}\r\n\r\n"
+    let bytes = std.bytes.of_str(wire)
+    let parser = http.SseParser.new()
+    let tools = Map.new<str, Tool>()
+    let rows: Vec<Event> = []
+    for i in 0..bytes.len() {
+        let at: u64 = 0
+        if parser.step(bytes[i..i + 1], mut at)? is .Some(frame) {
+            if decode_live(19, document(frame.data)?, mut tools)? is .Some(e) { rows.push(e.clone()) }
+        }
+    }
+    assert rows.len() == 1
+    assert rows[0].kind == .Delta && rows[0].generation == 19
+    assert rows[0].event_id == "ev1" && rows[0].message_id == "m" && rows[0].seq == 0
+    assert rows[0].session.value == "s" && rows[0].part == 3 && rows[0].text == "đúng"
+}
+
+test "a step abort is not terminal; execution sequence differs from live delta identity" {
+    let step = r#"{"id":"ev1","type":"session.step.failed","durable":{"seq":10},"data":{"sessionID":"s","error":{"type":"AbortError"}}}"#
+    let stop = r#"{"id":"ev2","type":"session.execution.interrupted","durable":{"seq":12},"data":{"sessionID":"s"}}"#
+    let tools = Map.new<str, Tool>()
+    let .Some(a) = decode_live(1, document(step)?, mut tools)? else { assert false; return }
+    let .Some(b) = decode_live(1, document(stop)?, mut tools)? else { assert false; return }
+    assert a.kind == .StepAborted && a.seq == 10
+    assert b.kind == .Interrupted && b.seq == 12
+    let ignored = r#"{"type":"session.reasoning.delta"}"#
+    assert decode_live(1, document(ignored)?, mut tools)?.is_none()
+}
+
+test "snapshot data stays typed and untrusted IDs cannot extend a reply URL" {
+    let r = Request { action: .Models, directory: "/tmp/p & q", connection: Connection { generation: 5 } }
+    let reply = response_event(r, .Reply)
+    let models = r#"{"data":[{"id":"nested/model","providerID":"demo","name":"Fixture"}]}"#
+    let rows = decode_rows(r, document(models)?, mut reply)?
+    assert rows[0].text == "Fixture" && rows[0].model == "demo/nested/model"
+    assert !route(r)?.path.contains("&")
+    r.action = .Active
+    let active = decode_rows(r, document(r#"{"data":{"s1":{"type":"running"}}}"#)?, mut reply)?
+    assert active[0].kind == .Active && active[0].session.value == "s1"
+    r.action = .Reject
+    r.session.value = "s1"
+    r.request_id = "../escape"
+    let bad = try route(r)
+    assert bad.is_err()
+    r.request_id = "per_1"
+    assert route(r)?.body == r#"{"decision":"reject"}"#
+    r.action = .Allow
+    assert route(r)?.body == r#"{"decision":"once"}"#
+}
+
+test "live requests unwrap form and permission envelopes with their real session ID" {
+    let form = r#"{"id":"ev1","type":"form.created","data":{"form":{"id":"f","title":"Choose","sessionID":"s","fields":[{"key":"name","type":"string"}]}}}"#
+    let permission = r#"{"id":"ev2","type":"permission.asked","data":{"sessionID":"s","id":"p","action":"edit","resources":["file"]}}"#
+    let tools = Map.new<str, Tool>()
+    let .Some(a) = decode_live(9, document(form)?, mut tools)? else { assert false; return }
+    let .Some(b) = decode_live(9, document(permission)?, mut tools)? else { assert false; return }
+    assert a.kind == .Form && a.session.value == "s" && a.request_id == "f" && a.text.contains("name")
+    assert b.kind == .Permission && b.session == a.session && b.request_id == "p" && b.text.contains("file")
+}
+
+test "tool lifecycle uses one card distinct from assistant text at ordinal zero" {
+    let tools = Map.new<str, Tool>()
+    let start = r#"{"id":"ev1","type":"session.tool.input.started","durable":{"seq":1},"data":{"id":"call","name":"edit","sessionID":"s","assistantMessageID":"m"}}"#
+    let call = r#"{"id":"ev2","type":"session.tool.called","durable":{"seq":2},"data":{"id":"call","sessionID":"s","assistantMessageID":"m"}}"#
+    let end = r#"{"id":"ev3","type":"session.tool.success","durable":{"seq":3},"data":{"id":"call","sessionID":"s","assistantMessageID":"m"}}"#
+    assert decode_live(1, document(start)?, mut tools)?.is_none()
+    let .Some(a) = decode_live(1, document(call)?, mut tools)? else { assert false; return }
+    let .Some(b) = decode_live(1, document(end)?, mut tools)? else { assert false; return }
+    assert a.kind == .ToolCalled && b.kind == .ToolSuccess && b.text.contains("edit")
+    assert b.message_id == "m" && a.part == b.part && a.part != 0 && tools.is_empty()
+}

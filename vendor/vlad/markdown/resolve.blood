@@ -1,0 +1,81 @@
+namespace markdown
+
+@derive(Eq, Show) pub struct Destination { pub destination: str, pub title: Option<str> }
+
+pub fn Document.resolve(document: Document, target: LinkTarget) -> Option<Destination> {
+    match target {
+        .Direct { destination, title } => .Some(decoded_destination(document.source(), destination, title)),
+        .Reference { label } => {
+            let .Some(definition) = document.definition(label.text(document.source())) else { return .None }
+            if definition.content is .Definition { destination, title, .. } {
+                .Some(decoded_destination(document.source(), destination, title))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+pub fn Document.definition(document: Document, label: str) -> Option<Block> {
+    document.block_defining(label_key(label))
+}
+
+pub fn Document.footnote(document: Document, label: str) -> Option<Block> {
+    document.block_defining(footnote_key(label))
+}
+
+priv fn Document.block_defining(document: Document, key: str) -> Option<Block> {
+    if !document.labels.contains(key) { return .None }
+    for stretch in document.stretches {
+        for index in 0..stretch.blocks.len() {
+            if !stretch.blocks[index].labels.contains(key) { continue }
+            let holding = [document.block(stretch.first + index)]
+            return if defining_block(document.source, holding, key) is .Some(block) { .Some(block.to_owned()) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn defining_block(source: str, blocks: [Block], key: str) -> Option<view Block> from { blocks } {
+    for index in 0..blocks.len() {
+        let found: Option<view Block> = match blocks[index].content {
+            .Definition { label, .. } => if label_key(label.text(source)) == key { return .Some(blocks[index]) } else { .None },
+            .Footnote { label, blocks: inner } => {
+                if footnote_key(label.text(source)) == key { return .Some(blocks[index]) }
+                defining_block(source, inner, key)
+            },
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } => defining_block(source, inner, key),
+            .List { items, .. } => defining_block_in_items(source, items, key),
+            _ => .None,
+        }
+        if found is .Some(block) { return .Some(block) }
+    }
+    .None
+}
+
+priv fn defining_block_in_items(source: str, items: [ListItem], key: str) -> Option<view Block> from { items } {
+    for item in items {
+        if defining_block(source, item.blocks, key) is .Some(block) { return .Some(block) }
+    }
+    .None
+}
+
+priv fn decoded_destination(source: str, destination: Range, title: Option<Vec<Range>>) -> Destination {
+    let decoded: Option<str> = if title is .Some(pieces) {
+        .Some(unescaped(std.text.join([piece.text(source).to_owned() for piece in pieces], "\n")))
+    } else {
+        .None
+    }
+    Destination { destination: unescaped(destination.text(source)), title: move decoded }
+}
+
+pub fn autolink_address(source: str, autolink: Inline) -> Option<str> {
+    let .Autolink { kind } = autolink.content else { return .None }
+    let written = autolink_text(source, autolink)
+    let shown = if autolink.marks.is_empty() { written.to_owned() } else { decoded_text(written, .Kept) }
+    match kind {
+        .Address => .Some(shown),
+        .Web => .Some("http://${shown}"),
+        .Email => .Some("mailto:${shown}"),
+    }
+}

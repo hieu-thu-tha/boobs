@@ -1,0 +1,190 @@
+namespace markdown
+
+priv const SHORTEST_SCHEME: u64 = 2
+priv const LONGEST_SCHEME: u64 = 32
+
+priv fn read_pointed_autolink(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    let end = start + 1
+    while end < scan.text.len() && scan.text.byte(end) > ' ' && scan.text.byte(end) != '<' && scan.text.byte(end) != '>' {
+        end += 1
+    }
+    if end >= segment_end(around.content, start) || scan.text.byte(end) != '>' { return false }
+    let kind: AutolinkKind = if has_scheme(scan.text, start + 1, end) {
+        .Address
+    } else if email_end(scan.text, start + 1, end) == Option.Some(end) {
+        .Email
+    } else {
+        return false
+    }
+    let marks = [Range { start, end: start + 1 }, Range { start: end, end: end + 1 }]
+    finish_inline(mut scan, around, Range { start, end: end + 1 }, marks, .Autolink { kind })
+    true
+}
+
+priv fn has_scheme(text: [u8], from: u64, to: u64) -> bool {
+    if !std.text.is_ascii_alpha(text[from]) { return false }
+    let end = from
+    while end < to && (std.text.is_ascii_alnum(text[end]) || text[end] == '+' || text[end] == '.' || text[end] == '-') {
+        end += 1
+    }
+    let length = end - from
+    end < to && text[end] == ':' && length >= SHORTEST_SCHEME && length <= LONGEST_SCHEME
+}
+
+priv fn read_bare_link(mut scan: InlineScan, around: Surroundings) -> bool {
+    let start = scan.position
+    if !std.text.is_ascii_alnum(scan.text.byte(start)) { return false }
+    if start > 0 && std.text.is_ascii_alnum(scan.text.byte(start - 1)) { return false }
+    let line_end = segment_end(around.content, start)
+    let limit = if scan.brackets.is_empty() { line_end } else { std.bytes.find_byte(scan.text, start, line_end, ']') }
+    let .Some(found) = bare_link_at(scan.text, start, limit) else { return false }
+    finish_inline(mut scan, around, Range { start, end: found.end }, [], .Autolink { kind: found.kind })
+    true
+}
+
+@derive(Copy) priv struct BareLink { priv kind: AutolinkKind, priv end: u64 }
+
+priv fn bare_link_at(text: str, start: u64, limit: u64) -> Option<BareLink> {
+    let scheme = scheme_length(text, start)
+    if scheme > 0 && (can_precede_address(text, start) || text.byte(start - 1) == '<') {
+        let .Some(end) = address_end(text, start, start + scheme, limit, .Optional) else { return .None }
+        return .Some(BareLink { kind: .Address, end })
+    }
+    if text.matches_at(start, "www.") && can_precede_address(text, start) {
+        if address_end(text, start, start, limit, .Required) is .Some(end) {
+            return .Some(BareLink { kind: .Web, end })
+        }
+    }
+    if start > 0 && is_email_name_byte(text.byte(start - 1)) { return .None }
+    let .Some(end) = email_end(text, start, limit) else { return .None }
+    .Some(BareLink { kind: .Email, end })
+}
+
+priv fn scheme_length(text: str, start: u64) -> u64 {
+    for scheme in ["https://", "http://", "ftp://"] {
+        let end = start + scheme.len()
+        if end <= text.len() && text.is_char_boundary(end) && text[start..end].eq_ignore_ascii_case(scheme) {
+            return scheme.len()
+        }
+    }
+    0
+}
+
+priv fn can_precede_address(text: str, start: u64) -> bool {
+    if start == 0 { return true }
+    let before = text.byte(start - 1)
+    is_whitespace(before) || before == '*' || before == '_' || before == '~' || before == '('
+        || before == '"' || before == '\''
+}
+
+@derive(Copy, Eq) priv enum DomainPeriod { Required, Optional }
+
+priv fn address_end(text: str, start: u64, domain: u64, limit: u64, period: DomainPeriod) -> Option<u64> {
+    let end = domain
+    while end < limit && !is_whitespace(text.byte(end)) && text.byte(end) != '<' {
+        end += 1
+    }
+    let trimmed_end = without_trailing_punctuation(text, start, end)
+    if trimmed_end <= domain || !has_valid_domain(text, domain, end, period) { .None } else { .Some(trimmed_end) }
+}
+
+priv fn has_valid_domain(text: str, from: u64, limit: u64, period: DomainPeriod) -> bool {
+    let end = from
+    let segment = from
+    let periods: u64 = 0
+    let underscores_in_last: u64 = 0
+    let underscores_before_last: u64 = 0
+    while end < limit && (text.byte(end) == '.' || is_domain_letter(text.byte(end))) {
+        if text.byte(end) == '.' {
+            if end == segment || end + 1 >= limit || !is_domain_letter(text.byte(end + 1)) { break }
+            segment = end + 1
+            periods += 1
+            underscores_before_last = underscores_in_last
+            underscores_in_last = 0
+        } else if text.byte(end) == '_' {
+            underscores_in_last += 1
+        }
+        end += 1
+    }
+    while end > segment && text.byte(end - 1) == '_' {
+        end -= 1
+        underscores_in_last -= 1
+    }
+    if end == segment || underscores_in_last + underscores_before_last > 0 { return false }
+    period == .Optional || periods > 0
+}
+
+priv fn is_domain_letter(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' || byte >= 128
+}
+
+priv fn without_trailing_punctuation(text: str, start: u64, from: u64) -> u64 {
+    let end = from
+    while end > start {
+        let last = text.byte(end - 1)
+        if last == ';' {
+            end = before_entity(text, start, end) ?? return end
+        } else if last == ')' {
+            if !has_extra_closing(text, start, end) { return end }
+            end -= 1
+        } else if is_trailing_punctuation(last) {
+            end -= 1
+        } else {
+            return end
+        }
+    }
+    end
+}
+
+priv fn is_trailing_punctuation(byte: u8) -> bool {
+    match byte {
+        '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' | '\'' | '"' => true,
+        _ => false,
+    }
+}
+
+priv fn before_entity(text: str, start: u64, end: u64) -> Option<u64> {
+    let offset = end - 1
+    while offset > start && std.text.is_ascii_alnum(text.byte(offset - 1)) {
+        offset -= 1
+    }
+    if offset == end - 1 || offset == start || text.byte(offset - 1) != '&' { return .None }
+    .Some(offset - 1)
+}
+
+priv fn has_extra_closing(text: str, start: u64, end: u64) -> bool {
+    let opened: u64 = 0
+    let closed: u64 = 0
+    for offset in start..end {
+        if text.byte(offset) == '(' { opened += 1 }
+        if text.byte(offset) == ')' { closed += 1 }
+    }
+    closed > opened
+}
+
+priv fn is_email_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '.' || byte == '-' || byte == '_' || byte == '+'
+}
+
+priv fn email_end(text: [u8], start: u64, limit: u64) -> Option<u64> {
+    let at = start
+    while at < limit && is_email_name_byte(text[at]) {
+        at += 1
+    }
+    if at == start || at >= limit || text[at] != '@' { return .None }
+    let end = at + 1
+    while end < limit && is_email_domain_byte(text[end]) {
+        end += 1
+    }
+    while end > at + 1 && text[end - 1] == '.' {
+        end -= 1
+    }
+    if end == at + 1 || text[end - 1] == '-' || text[end - 1] == '_' { return .None }
+    if std.bytes.find_byte(text, at, end, '.') == end || text[at + 1] == '.' { return .None }
+    .Some(end)
+}
+
+priv fn is_email_domain_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' || byte == '.'
+}

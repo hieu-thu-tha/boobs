@@ -1,0 +1,50 @@
+namespace markdown
+
+pub fn erase_mark(document: Document, requested: Selection) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    if !selection.range().is_empty() { return .None }
+    let caret = selection.head
+    let near = document.blocks_at(caret)
+    if verbatim_block_at(near, caret) is .Some(block) { return erase_fence(source, block, caret) }
+    let line = line_containing(source, caret)
+    let before = source[line.start..caret].clone()
+    if is_heading_marker(before) { return .Some(replaced_by(Range { start: line.start, end: caret }, "")) }
+    let prefix = line_prefix(before)
+    if !prefix.rest.is_empty() { return .None }
+    if prefix.marker is .Some(marker) { return .Some(erase_item_marker(caret, marker)) }
+    if prefix.quote.is_empty() { return .None }
+    let outer = outer_quote(prefix.quote)
+    .Some(replaced_by(Range { start: line.start, end: caret }, if outer.is_empty() { "" } else { "${outer} " }))
+}
+
+priv const TASK_BOX_LENGTH: u64 = 4
+
+priv fn erase_item_marker(caret: u64, marker: PrefixMarker) -> Edit {
+    if marker.task.is_some() { return replaced_by(Range { start: caret - TASK_BOX_LENGTH, end: caret }, "") }
+    let width = content_width(marker)
+    replaced_by(Range { start: caret - width, end: caret }, std.text.repeat(" ", width))
+}
+
+priv fn replaced_by(range: Range, text: str) -> Edit {
+    Edit { replacements: [Replacement { range, text: text.clone() }], selection: Selection.caret(range.start + text.len()) }
+}
+
+priv fn erase_fence(source: str, block: Block, caret: u64) -> Option<Edit> {
+    if block.marks.len() != 2 || block.content is .Html { .. } { return .None }
+    let opening = block.marks[0]
+    let closing = block.marks[1]
+    if line_containing(source, opening.end).end >= closing.start { return .None }
+    let content = Range { start: line_containing(source, opening.end).next, end: line_containing(source, closing.start).start }
+    let is_on_opening = opening.touches(caret) && caret > opening.start && is_run(opening.text(source))
+    let is_on_closing = closing.touches(caret)
+    if !is_on_opening && !is_on_closing && caret != content.start { return .None }
+    if is_blank_text(content.text(source)) { return .Some(replaced_by(block.range, "")) }
+    if is_on_closing { return .Some(unchanged(Selection.caret(line_containing(source, content.end - 1).end))) }
+    if !is_on_opening { return .Some(unchanged(Selection.caret(caret))) }
+    let last = line_containing(source, content.end - 1).end
+    .Some(Edit {
+        replacements: [removal(Range { start: block.range.start, end: content.start }), removal(Range { start: last, end: block.range.end })],
+        selection: Selection.caret(block.range.start),
+    })
+}

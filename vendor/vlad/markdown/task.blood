@@ -1,0 +1,58 @@
+namespace markdown
+
+@derive(Copy) priv struct ItemLine { priv content_start: u64, priv task: Option<Task> }
+
+pub fn toggle_task(document: Document, requested: Selection) -> Option<Edit> {
+    let source = document.source()
+    let selection = settled(source, requested)
+    let items: Vec<ItemLine> = []
+    collect_items(mut items, source, document.blocks_touching(selection.range()), selection.range())
+    if items.is_empty() { return .None }
+    let is_completion = has_open_task(items)
+    let replacements: Vec<Replacement> = []
+    for item in items {
+        if item.task is .Some(task) {
+            let state = Range { start: task.range.start + 1, end: task.range.start + 2 }
+            replacements.push(Replacement { range: state, text: if is_completion { "x" } else { " " } })
+        } else {
+            replacements.push(insertion_at(item.content_start, "[ ] "))
+        }
+    }
+    let moved = selection_after(replacements, selection)
+    .Some(Edit { replacements: move replacements, selection: moved })
+}
+
+priv fn has_open_task(items: [ItemLine]) -> bool {
+    for item in items {
+        if item.task is .Some(task) && task.state == .Open { return true }
+    }
+    false
+}
+
+priv fn collect_items(mut found: Vec<ItemLine>, source: str, blocks: [Block], range: Range) {
+    for block in blocks {
+        if !overlaps(block.range, range) { continue }
+        match block.content {
+            .Quote { blocks: inner } | .Callout { blocks: inner, .. } | .Footnote { blocks: inner, .. } => collect_items(mut found, source, inner, range),
+            .List { items, .. } => {
+                for item in items {
+                    if overlaps(item.range, range) { collect_item(mut found, source, item, range) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn collect_item(mut found: Vec<ItemLine>, source: str, item: ListItem, range: Range) {
+    let line = line_containing(source, item.range.start)
+    let count = found.len()
+    let own = ItemLine { content_start: item.marks[0].end, task: item.task }
+    if overlaps(Range { start: line.start, end: line.end }, range) {
+        found.push(own)
+        collect_items(mut found, source, item.blocks, range)
+        return
+    }
+    collect_items(mut found, source, item.blocks, range)
+    if found.len() == count { found.push(own) }
+}

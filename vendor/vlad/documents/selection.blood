@@ -1,0 +1,37 @@
+namespace documents
+
+@derive(Copy, Eq, Show) pub struct Selection { pub anchor: Position, pub head: Position }
+
+@derive(Copy, Eq, Show) pub struct SelectionEnds { pub anchor: u64, pub head: u64 }
+
+@derive(Copy, Eq) priv enum Mover { Author, SomeoneElse }
+
+pub fn Selection.caret(position: Position) -> Selection { Selection { anchor: position, head: position } }
+
+pub fn Selection.is_caret(selection: Selection) -> bool { selection.anchor == selection.head }
+
+pub fn Selection.span(selection: Selection) -> Span {
+    if selection.anchor <= selection.head {
+        Span { first: selection.anchor, last: selection.head }
+    } else {
+        Span { first: selection.head, last: selection.anchor }
+    }
+}
+
+priv fn moved_selection(selection: Selection, shifts: [Shift], mover: Mover) -> Selection {
+    if selection.is_caret() {
+        let side = match mover {
+            .Author => Side.After,
+            .SomeoneElse => Side.Before,
+        }
+        return Selection.caret(Position { offset: moved_edge(shifts, selection.head.byte(), side) })
+    }
+    let span = selection.span()
+    let start = moved_edge(shifts, span.start().byte(), .After)
+    let end = std.num.max(start, moved_edge(shifts, span.end().byte(), .Before))
+    if selection.anchor < selection.head {
+        Selection { anchor: Position { offset: start }, head: Position { offset: end } }
+    } else {
+        Selection { anchor: Position { offset: end }, head: Position { offset: start } }
+    }
+}

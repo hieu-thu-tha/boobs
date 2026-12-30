@@ -1,0 +1,24 @@
+namespace markdown
+
+priv fn footnote_key(label: str) -> str {
+    "^${label_key(label)}"
+}
+
+priv fn label_key(label: str) -> str {
+    let words: Vec<str> = []
+    for line in label.lines() {
+        let content = without_quote_marks(line)
+        for word in std.text.split_whitespace(content) {
+            words.push(word.clone())
+        }
+    }
+    std.text.lower(std.text.join(words, " ")).replace("ß", "ss")
+}
+
+priv fn without_quote_marks(line: str) -> str {
+    let start: u64 = 0
+    while start < line.len() && (is_spacing(line.byte(start)) || line.byte(start) == '>') {
+        start += 1
+    }
+    line[start..].clone()
+}

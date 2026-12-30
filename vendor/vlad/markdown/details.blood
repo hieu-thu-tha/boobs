@@ -1,0 +1,97 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub enum DetailsStanding { Closed, Open }
+
+@derive(Eq, Show) pub struct Details { pub words: Vec<Range>, pub body: Option<Range>, pub standing: DetailsStanding, pub last: u64 }
+
+pub fn Document.details(document: Document, index: u64) -> Option<Details> {
+    let range = document.range(index)
+    let source = document.source()
+    if !document.is_html(index) || !opens_details(range.text(source)) { return .None }
+    let last = document.details_end(index)?
+    let tag_end = found(source, ">", range.start, range.end)
+    let standing: DetailsStanding = if has_word(source[range.start..tag_end], "open") { .Open } else { .Closed }
+    let closing = if last == index { last_found(source, "</details", range) } else { range.end }
+    let summary = found(source, "<summary", tag_end, closing)
+    let summary_end = found(source, SUMMARY_END, summary, closing)
+    let body_start = if summary_end < closing { summary_end + SUMMARY_END.len } else { tag_end + 1 }
+    let body = within_blanks(source, Range { start: std.num.min(body_start, closing), end: closing })
+    let words: Vec<Range> = if summary_end < closing { between_tags(source, Range { start: summary, end: summary_end }) } else { [] }
+    .Some(Details { words, body: if body.is_empty() { .None } else { .Some(body) }, standing, last })
+}
+
+priv const SUMMARY_END: str = "</summary>"
+
+priv const FARTHEST_END: u64 = 4096
+
+priv fn Document.details_end(document: Document, first: u64) -> Option<u64> {
+    let open: u64 = 0
+    for index in first..std.num.min(document.count(), first + FARTHEST_END) {
+        if !document.is_html(index) { continue }
+        let range = document.range(index)
+        open += occurrences(document.source(), "<details", range)
+        let closed = occurrences(document.source(), "</details", range)
+        if closed >= open { return .Some(index) }
+        open -= closed
+    }
+    .None
+}
+
+priv fn found(source: str, words: str, from: u64, limit: u64) -> u64 {
+    if from >= limit { return limit }
+    let at = std.text.find_fold_from(source[from..limit], words, 0) ?? limit - from
+    from + at
+}
+
+priv fn last_found(source: str, words: str, range: Range) -> u64 {
+    loop (last: u64 = range.end, from: u64 = range.start) {
+        let at = found(source, words, from, range.end)
+        if at == range.end { break last }
+        continue(at, at + words.len())
+    }
+}
+
+priv fn occurrences(source: str, words: str, range: Range) -> u64 {
+    loop (count: u64 = 0, from: u64 = range.start) {
+        let at = found(source, words, from, range.end)
+        if at == range.end { break count }
+        continue(count + 1, at + words.len())
+    }
+}
+
+priv const DETAILS_TAG: str = "<details"
+
+priv fn opens_details(text: str) -> bool {
+    let start = text.trim_start()
+    if start.len() <= DETAILS_TAG.len || !start.is_char_boundary(DETAILS_TAG.len) || start[..DETAILS_TAG.len].lower() != DETAILS_TAG { return false }
+    let next = start.byte(DETAILS_TAG.len)
+    next == '>' || is_blank_byte(next)
+}
+
+priv fn is_blank_byte(byte: u8) -> bool { byte == ' ' || byte == '\n' || byte == '\t' || byte == '\r' }
+
+priv fn has_word(tag: str, wanted: str) -> bool {
+    for word in tag.replace("\n", " ").replace("=", " ").split(" ") { if word == wanted { return true } }
+    false
+}
+
+priv fn within_blanks(source: str, range: Range) -> Range {
+    let start = range.start
+    let end = range.end
+    while start < end && is_blank_byte(source.byte(start)) { start += 1 }
+    while end > start && is_blank_byte(source.byte(end - 1)) { end -= 1 }
+    Range { start, end }
+}
+
+priv fn between_tags(source: str, range: Range) -> Vec<Range> {
+    let pieces: Vec<Range> = []
+    loop (at: u64 = range.start) {
+        let tag = found(source, "<", at, range.end)
+        if tag > at { pieces.push(Range { start: at, end: tag }) }
+        if tag == range.end { break }
+        let after = found(source, ">", tag, range.end)
+        if after == range.end { break }
+        continue(after + 1)
+    }
+    pieces
+}

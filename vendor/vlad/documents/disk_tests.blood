@@ -1,0 +1,139 @@
+namespace documents
+
+priv fn plain(content: str) -> FileText { FileText { byte_order_mark: .Absent, content: content.clone() } }
+
+priv fn text_of_conflict(document: Document) -> Option<str> {
+    let .Some(theirs) = document.conflict() else { return .None }
+    .Some(theirs.content.clone())
+}
+
+test "a document has unsaved changes only while its text differs from the saved one" {
+    let document = opened("a")
+    assert !document.has_unsaved_changes()
+    change_now(mut document, ANA, 1, 1, "b")?
+    assert document.has_unsaved_changes()
+    let _ = document.undo(ANA)
+    assert !document.has_unsaved_changes()
+    let _ = document.redo(ANA)
+    assert document.has_unsaved_changes()
+}
+
+test "a new document has nothing to save until someone types" {
+    let document = Document.new()
+    assert !document.has_unsaved_changes()
+    change_now(mut document, ANA, 0, 0, "a")?
+    assert document.has_unsaved_changes()
+}
+
+test "text typed while a save is being written stays unsaved" {
+    let document = opened("a")
+    change_now(mut document, ANA, 1, 1, "b")?
+    let snapshot = document.snapshot()?
+    change_now(mut document, ANA, 2, 2, "c")?
+    document.record_saved(snapshot)
+    assert snapshot.to_bytes() == std.bytes.of_str("ab")
+    assert document.has_unsaved_changes()
+    let _ = document.undo(ANA)
+    assert !document.has_unsaved_changes()
+}
+
+test "saving keeps the byte order mark and the line endings" {
+    let bytes = std.bytes.of_str("\u{FEFF}um\r\n")
+    let document = Document.open(FileText.from_bytes(bytes)?)
+    assert document.snapshot()?.to_bytes() == bytes
+}
+
+test "hearing about our own save changes nothing" {
+    let document = opened("a")
+    change_now(mut document, ANA, 1, 1, "b")?
+    let snapshot = document.snapshot()?
+    document.record_saved(snapshot)
+    change_now(mut document, ANA, 2, 2, "c")?
+    assert document.record_disk_change(plain("ab")) == .TextUnchanged
+    assert document.conflict().is_none()
+}
+
+test "a file changed on disk reloads by itself when nothing is unsaved, and carets stay on their text" {
+    let document = opened("um\ndois\ntrês\n")
+    put_caret(mut document, ANA, 9)?
+    let change = document.record_disk_change(plain("zero\num\ndois\ntrês\n"))
+    assert change == .Reloaded(Edit.new(Revision { number: 0 }, [replacing(0, 0, "zero\n")])?)
+    assert selected(document, ANA) == .Some((14, 14))
+    assert !document.has_unsaved_changes()
+}
+
+test "a reload can be undone" {
+    let document = opened("a")
+    let _ = document.record_disk_change(plain("b"))
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "a"
+    assert document.has_unsaved_changes()
+}
+
+test "a file changed on disk while edited is a conflict that keeps both versions" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    assert document.record_disk_change(plain("deles")) == .Conflicted
+    assert document.text().to_str() == "nosso"
+    assert text_of_conflict(document) == .Some("deles")
+}
+
+test "a document in conflict cannot be saved over the other version" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    assert (try document.snapshot()).is_err()
+    document.keep_ours()?
+    assert document.has_unsaved_changes()
+    assert document.snapshot()?.to_bytes() == std.bytes.of_str("nosso")
+}
+
+test "undoing back to the first text during a conflict is still unsaved" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    let _ = document.undo(ANA)
+    assert document.has_unsaved_changes()
+}
+
+test "taking the other version can be undone, so ours is never lost" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    document.take_theirs()?
+    assert document.text().to_str() == "deles"
+    assert !document.has_unsaved_changes()
+    let _ = document.undo(ANA)
+    assert document.text().to_str() == "nosso"
+}
+
+test "a conflict ends when the disk comes to hold our text" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    assert document.record_disk_change(plain("nosso")) == .TextUnchanged
+    assert document.conflict().is_none()
+    assert !document.has_unsaved_changes()
+}
+
+test "a reload adopts the byte order mark of the file" {
+    let document = opened("a")
+    let _ = document.record_disk_change(FileText { byte_order_mark: .Present, content: "b" })
+    assert document.snapshot()?.to_bytes() == std.bytes.of_str("\u{FEFF}b")
+}
+
+test "taking a version equal to ours makes no new revision" {
+    let document = opened("a")
+    change_now(mut document, ANA, 0, 1, "nosso")?
+    let _ = document.record_disk_change(plain("deles"))
+    change_now(mut document, ANA, 0, 5, "deles")?
+    assert document.take_theirs()?.is_empty()
+    assert document.revision() == Revision { number: 2 }
+    assert !document.has_unsaved_changes()
+}
+
+test "a conflict cannot be resolved where there is none" {
+    let document = opened("a")
+    assert (try document.keep_ours()).is_err()
+    assert (try document.take_theirs()).is_err()
+}

@@ -1,0 +1,126 @@
+namespace markdown
+
+priv struct Scanned { priv scan: Scan, priv resumes_at: Option<u64> }
+
+priv fn scan_blocks(source: [u8], from: u64, resumes: |u64| -> bool) -> Scanned {
+    let scan = new_scan()
+    let position = from
+    if from == 0 && front_matter_end(source) is .Some(end) {
+        add_front_matter(mut scan, source, end)
+        position = after_line_ending(source, end)
+    }
+    while position < source.len() {
+        let line = line_at(source, position)
+        let blocks_before = scan.nodes[ROOT].children.len()
+        scan_line(mut scan, source, line)
+        if position > from && opened_fresh_block(scan, blocks_before, position) && resumes(position) {
+            scan.nodes[ROOT].children.truncate(scan.nodes[ROOT].children.len() - 1)
+            return Scanned { scan, resumes_at: .Some(position) }
+        }
+        position = line.next
+    }
+    close_to_depth(mut scan, source, 1)
+    Scanned { scan, resumes_at: .None }
+}
+
+priv fn opened_fresh_block(scan: Scan, blocks_before: u64, line_start: u64) -> bool {
+    let count = scan.nodes[ROOT].children.len()
+    if count <= blocks_before { return false }
+    let last = scan.nodes[ROOT].children[count - 1]
+    scan.nodes[last].begins == .Fresh && scan.nodes[last].line_start == line_start
+}
+
+priv fn front_matter_end(source: [u8]) -> Option<u64> {
+    let first = line_at(source, 0)
+    if !is_front_matter_fence(source, first, b"---") { return .None }
+    let line = line_at(source, first.next)
+    if is_blank_from(source, cursor_at(line)) { return .None }
+    while line.start < source.len() {
+        if is_front_matter_fence(source, line, b"---") || is_front_matter_fence(source, line, b"...") {
+            return .Some(line.end)
+        }
+        line = line_at(source, line.next)
+    }
+    .None
+}
+
+priv fn is_front_matter_fence(source: [u8], line: Line, fence: [u8]) -> bool {
+    std.bytes.eq(source[line.start..before_spacing(source, line.start, line.end)], fence)
+}
+
+priv fn add_front_matter(mut scan: Scan, source: [u8], end: u64) {
+    let first = line_at(source, 0)
+    let index = open_node(mut scan, source, .FrontMatter, cursor_at(first))
+    scan.nodes[index].marks.push(Range { start: 0, end: first.end })
+    let line = line_at(source, first.next)
+    while line.end < end {
+        add_verbatim_line(mut scan.nodes[index], source, cursor_at(line))
+        line = line_at(source, line.next)
+    }
+    scan.nodes[index].marks.push(Range { start: line.start, end })
+    scan.nodes[index].end = end
+    close_innermost(mut scan, source)
+}
+
+priv fn scan_line(mut scan: Scan, source: [u8], line: Line) {
+    scan.line_begins = if is_paragraph(innermost_kind(scan)) { .WithinParagraph } else { .Fresh }
+    let .Open { depth, cursor } = match_open_nodes(mut scan, source, line) else { return }
+    if depth == scan.open.len() && holds_verbatim_lines(innermost_kind(scan)) {
+        continue_verbatim(mut scan, source, cursor)
+        return
+    }
+    while !is_blank_from(source, cursor) {
+        match open_block(mut scan, source, cursor, depth) {
+            .Nothing => break,
+            .LineConsumed => return,
+            .Container(after) => {
+                cursor = after
+                depth = scan.open.len()
+            },
+        }
+    }
+    add_text(mut scan, source, cursor, depth)
+}
+
+priv fn continue_verbatim(mut scan: Scan, source: [u8], cursor: Cursor) {
+    let index = innermost(scan)
+    let line = Range { start: cursor.offset, end: cursor.line.end }
+    match scan.nodes[index].kind {
+        .Mathematics => {
+            let content = trimmed(source, line)
+            if source[content.start..content.end].ends_with(b"$$") {
+                let mark = Range { start: content.end - 2, end: content.end }
+                if content.length() > 2 {
+                    let before = Range { start: content.start, end: mark.start }
+                    scan.nodes[index].lines.push(CodeLine { padding: 0, range: before })
+                }
+                scan.nodes[index].marks.push(mark)
+                scan.nodes[index].end = mark.end
+                close_innermost(mut scan, source)
+                return
+            }
+            add_verbatim_line(mut scan.nodes[index], source, cursor)
+        },
+        .Html { ending } => {
+            add_verbatim_line(mut scan.nodes[index], source, cursor)
+            if html_ends_on(source, line, ending) { close_innermost(mut scan, source) }
+        },
+        _ => add_verbatim_line(mut scan.nodes[index], source, cursor),
+    }
+}
+
+priv fn add_text(mut scan: Scan, source: [u8], cursor: Cursor, depth: u64) {
+    let blank = is_blank_from(source, cursor)
+    let is_lazy = depth < scan.open.len() && !blank && is_paragraph(innermost_kind(scan))
+    if !is_lazy { close_to_depth(mut scan, source, depth) }
+    if blank { return }
+    let start = past_indentation(source, cursor)
+    if !(innermost_kind(scan) is .Paragraph | .Table) {
+        let _ = open_node(mut scan, source, .Paragraph, start)
+    }
+    let index = innermost(scan)
+    let range = Range { start: start.offset, end: cursor.line.end }
+    if scan.nodes[index].lines.is_empty() { scan.nodes[index].start = start.offset }
+    scan.nodes[index].lines.push(CodeLine { padding: 0, range })
+    scan.nodes[index].end = trimmed(source, range).end
+}

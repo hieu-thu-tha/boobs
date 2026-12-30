@@ -1,0 +1,56 @@
+namespace documents
+
+pub fn Text.line_of(text: Text, position: Position) -> u64 {
+    let place = place_of(text.chunks, position.byte())
+    if text.is_empty() { return 0 }
+    let preceding = text.chunks[place.chunk].bytes.view_range(0, place.inside)
+    text.chunks[place.chunk].breaks_before + std.bytes.count_byte(preceding, '\n')
+}
+
+pub fn Text.line_span(text: Text, line: u64) -> Option<Span> {
+    if line >= text.line_count() { return .None }
+    let first = Position { offset: line_start(text, line) }
+    .Some(Span { first, last: Position { offset: line_end(text, line) } })
+}
+
+pub fn Text.line_column(text: Text, position: Position) -> LineColumn {
+    let line = text.line_of(position)
+    let preceding = slice_of(text, line_start(text, line), position.byte())
+    LineColumn { line, column: std.text.grapheme_count(preceding) }
+}
+
+pub fn Text.nearest_position(text: Text, target: LineColumn) -> Position {
+    let line = std.num.min(target.line, text.line_count() - 1)
+    let start = line_start(text, line)
+    let content = slice_of(text, start, line_end(text, line))
+    let inside: u64 = 0
+    for _ in 0..target.column {
+        if inside == content.len() { break }
+        inside = std.text.next_grapheme(content, inside)
+    }
+    Position { offset: start + inside }
+}
+
+priv fn line_start(text: Text, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    line_break(text, line - 1) + 1
+}
+
+priv fn line_end(text: Text, line: u64) -> u64 {
+    if line + 1 == text.line_count() { return text.len() }
+    let end = line_break(text, line)
+    if end > line_start(text, line) && byte_at(text, end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn byte_at(text: Text, byte: u64) -> u8 {
+    let place = place_of(text.chunks, byte)
+    text.chunks[place.chunk].bytes.byte(place.inside)
+}
+
+priv fn line_break(text: Text, number: u64) -> u64 {
+    let index = last_chunk_where(text.chunks, |candidate| text.chunks[candidate].breaks_before <= number)
+    let bytes = text.chunks[index].bytes.view_of()
+    let at = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    for _ in 0..number - text.chunks[index].breaks_before { at = std.bytes.find_byte(bytes, at + 1, bytes.len(), '\n') }
+    text.chunks[index].start + at
+}

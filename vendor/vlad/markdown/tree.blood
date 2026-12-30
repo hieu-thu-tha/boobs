@@ -1,0 +1,102 @@
+namespace markdown
+
+pub type HeadingLevel = u64 where self >= 1 && self <= 6
+
+@derive(Eq, Show) pub struct Block {
+    pub range: Range
+    pub marks: Vec<Range>
+    pub content: BlockContent
+}
+
+@derive(Eq, Show) pub enum BlockContent {
+    Paragraph { inlines: Vec<Inline> }
+    Heading { level: HeadingLevel, inlines: Vec<Inline> }
+    Quote { blocks: Vec<Block> }
+    Callout { kind: CalloutKind, blocks: Vec<Block> }
+    List { numbering: Numbering, spacing: Spacing, items: Vec<ListItem> }
+    Table { alignments: Vec<Alignment>, header: TableRow, rows: Vec<TableRow> }
+    Code { origin: CodeOrigin, lines: Vec<CodeLine> }
+    Mermaid { lines: Vec<CodeLine> }
+    Mathematics { lines: Vec<CodeLine> }
+    Html { lines: Vec<CodeLine> }
+    FrontMatter { lines: Vec<CodeLine> }
+    Rule
+    Footnote { label: Range, blocks: Vec<Block> }
+    Definition { label: Range, destination: Range, title: Option<Vec<Range>> }
+}
+
+@derive(Copy, Eq, Show) pub enum CalloutKind { Note, Tip, Important, Warning, Caution }
+
+@derive(Copy, Eq, Show) pub enum Numbering {
+    Bullet
+    Ordered { first: u64 }
+}
+
+@derive(Copy, Eq, Show) pub enum Spacing { Tight, Loose }
+
+@derive(Eq, Show) pub struct ListItem {
+    pub range: Range
+    pub marks: Vec<Range>
+    pub task: Option<Task>
+    pub blocks: Vec<Block>
+}
+
+@derive(Copy, Eq, Show) pub struct Task { pub range: Range, pub state: TaskState }
+
+@derive(Copy, Eq, Show) pub enum TaskState { Open, Done }
+
+@derive(Copy, Eq, Show) pub enum Alignment { Unset, Left, Center, Right }
+
+@derive(Eq, Show) pub struct TableRow {
+    pub range: Range
+    pub marks: Vec<Range>
+    pub cells: Vec<TableCell>
+}
+
+@derive(Eq, Show) pub struct TableCell {
+    pub range: Range
+    pub marks: Vec<Range>
+    pub inlines: Vec<Inline>
+}
+
+@derive(Copy, Eq, Show) pub enum CodeOrigin {
+    Indented
+    Fenced { language: Option<Range> }
+}
+
+@derive(Copy, Eq, Show) pub struct CodeLine { pub padding: u64, pub range: Range }
+
+@derive(Eq, Show) pub struct Inline {
+    pub range: Range
+    pub marks: Vec<Range>
+    pub content: InlineContent
+}
+
+@derive(Eq, Show) pub enum InlineContent {
+    Text
+    Escape
+    Entity { text: str }
+    Emoji { text: str }
+    SoftBreak
+    HardBreak
+    Code { pieces: Vec<Range> }
+    Mathematics { display: MathematicsDisplay, pieces: Vec<Range> }
+    Html { pieces: Vec<Range> }
+    Emphasis { inlines: Vec<Inline> }
+    Strong { inlines: Vec<Inline> }
+    Strike { inlines: Vec<Inline> }
+    Highlight { inlines: Vec<Inline> }
+    Link { target: LinkTarget, inlines: Vec<Inline> }
+    Image { target: LinkTarget, inlines: Vec<Inline> }
+    Autolink { kind: AutolinkKind }
+    FootnoteReference { label: Range }
+}
+
+@derive(Copy, Eq, Show) pub enum MathematicsDisplay { Inline, Block }
+
+@derive(Copy, Eq, Show) pub enum AutolinkKind { Address, Web, Email }
+
+@derive(Eq, Show) pub enum LinkTarget {
+    Direct { destination: Range, title: Option<Vec<Range>> }
+    Reference { label: Range }
+}

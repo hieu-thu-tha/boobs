@@ -1,0 +1,6 @@
+Package {
+    name: "markdown"
+    deps: [Dep { name: "html", source: .Blood }]
+    test_deps: [Dep { name: "md", source: .Blood }]
+    caps: []
+}

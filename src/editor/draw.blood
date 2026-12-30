@@ -1,0 +1,168 @@
+namespace boobs.editor
+
+priv const PAD: f32 = 8.0
+
+@derive(Copy)
+priv struct Grid {
+    priv cell: f32
+    priv pitch: f32
+    priv gutter: f32
+    priv width: f32
+    priv font: ui.Font
+    priv code: ui.StyleId
+    priv numbers: ui.StyleId
+    priv current: ui.StyleId
+    priv active: ui.StyleId
+    priv selection: ui.StyleId
+    priv caret: ui.StyleId
+}
+
+priv fn bg<Msg>(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+}
+
+priv fn grid<Msg>(mut v: ui.View<Msg>, size: f32, count: u64, focused: bool) -> Grid {
+    let font = ui.Font.sized(std.num.clamp<f32>(size, 8.0, 56.0), ui.FACE_MONO)
+    let cell = std.num.max<f32>(1.0, v.measure_text("0000000000", font) / 10.0)
+    let digits = std.num.max<u64>(3, "$count".len())
+    let label = ui.Style { font, text_align: .Some(.Right), skip_text_measure: true }
+    Grid {
+        cell, pitch: std.f32.ceil(font.size_pt * 1.55), gutter: (digits + 3).to_f32() * cell
+        width: v.width() + 2.0 * cell, font
+        code: v.style(ui.Style { font, color: .Some(ui.Color.from_rgb(0xdce1e6, 1.0)), skip_text_measure: true })
+        numbers: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x858d97, 1.0)), ..label })
+        current: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x89e1bc, 1.0)), ..label })
+        active: bg(mut v, 0x1c2125)
+        selection: bg(mut v, if focused { 0x305348 } else { 0x343c44 })
+        caret: bg(mut v, 0x89e1bc)
+    }
+}
+
+// Slice to a bounded run before asking the host to measure. A prefix can
+// contain wide glyphs, so use the actual native font advance for paint.
+priv fn advance<Msg>(mut v: ui.View<Msg>, g: Grid, line: str, start: u64, end: u64, at: u64) -> f32 {
+    if at <= start { return 0.0 }
+    let to = std.num.min(at, end)
+    let prefix: view str = line[start..to]
+    let expanded = prefix.to_owned().replace("\t", "    ")
+    v.measure_text(expanded, g.font)
+}
+
+priv fn band<Msg>(mut v: ui.View<Msg>, key: str, x: f32, w: f32, h: f32, style: ui.StyleId) {
+    if w <= 0.0 { return }
+    v.row(key, ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.spacer("offset", .Fixed(x), .Fixed(1.0))
+        v.rect("fill", ui.Box { w: .Fixed(w), h: .Fixed(h), style })
+    }
+}
+
+priv fn row<Msg>(b: Buffer, mut v: ui.View<Msg>, g: Grid, chosen: documents.Selection,
+    index: u64, active: bool, span: documents.Span) {
+    let range = chosen.span()
+    let line = b.doc.text().slice(span)
+    let base = span.start().byte()
+    let lo = std.num.clamp(range.start().byte(), base, span.end().byte()) - base
+    let hi = std.num.clamp(range.end().byte(), base, span.end().byte()) - base
+    let caret = std.num.clamp(chosen.head.byte(), base, span.end().byte()) - base
+    let through = range.start() <= span.end() && range.end() > span.end()
+    if active && !b.marked.is_empty() {
+        line = "${line[0..lo]}${b.marked}${line[hi..line.len()]}"
+        caret = lo + b.mark_caret
+        hi = lo + b.marked.len()
+        through = false
+    }
+    let start = byte_at_column(line, b.left.to_u64())
+    let end = start + byte_at_column(line[start..line.len()], (g.width / g.cell).to_u64() + 2)
+    let run: view str = line[start..end]
+    let text = run.to_owned().replace("\t", "    ")
+    let style = if active && b.focused { g.active } else { ui.StyleId.none() }
+    v.row_ix(index, ui.Box { h: .Fixed(g.pitch), align: .Center, style }) { mut v =>
+        let label = if active && b.focused { g.current } else { g.numbers }
+        if g.gutter >= g.cell * 3.0 {
+            v.text_box("number", "${index + 1}", .Fixed(g.gutter - g.cell * 2.0), .Fixed(g.pitch), label)
+            v.spacer("gap", .Fixed(g.cell * 2.0), .Fixed(1.0))
+        } else { v.spacer("gap", .Fixed(g.gutter), .Fixed(1.0)) }
+        v.stack("ink", ui.Box { h: .Fill }) { mut v =>
+            if hi > lo || through {
+                let x = advance(mut v, g, line, start, end, lo)
+                let right = advance(mut v, g, line, start, end, hi)
+                if through && hi >= start { right += g.cell }
+                band(mut v, "selection", x, right - x, g.pitch, g.selection)
+            }
+            v.text_box("text", text, .Fixed(g.width), .Fixed(g.pitch), g.code)
+            if active && b.focused && caret >= start && caret <= end {
+                let x = advance(mut v, g, line, start, end, caret)
+                band(mut v, "caret", x, 1.6, g.pitch - 3.0, g.caret)
+            }
+        }
+    }
+}
+
+priv fn paint<Msg>(b: Buffer, mut v: ui.View<Msg>, g: Grid) {
+    let chosen = selection(b)
+    let p = if b.marked.is_empty() { chosen.head } else { chosen.span().start() }
+    let active = b.doc.text().line_of(p)
+    let first = b.top.to_u64()
+    let end = std.num.min(b.doc.text().line_count(), first + (v.height() / g.pitch).to_u64() + 2)
+    v.spacer("inset", .Fixed(1.0), .Fixed(PAD))
+    for index in first..end {
+        let .Some(span) = b.doc.text().line_span(index) else { break }
+        row(b, mut v, g, chosen, index, index == active, span)
+    }
+}
+
+priv fn route(b: Buffer, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button: .Left, .. } | .Up { button: .Left } | .Cancel | .Wheel { .. } => true
+        .Move => b.dragging
+        .Key { key, .. } => handles(key, e.mods)
+        .Focus | .Blur | .Text { .. } | .Composing { .. } => true
+        _ => false
+    }
+}
+
+// Dispatch the displayed layout's local coordinates, including the actual
+// pane extent from the input snapshot. No stale scale or window size in state.
+priv fn cells(move e: ui.InputEvent, g: Grid) -> ui.InputEvent {
+    e.x = (e.x - g.gutter) / g.cell
+    e.y = (e.y - PAD) / g.pitch
+    e.rect.w = std.num.max<f32>(1.0, (e.rect.w - g.gutter - 3.0) / g.cell)
+    e.rect.h = std.num.max<f32>(1.0, (e.rect.h - PAD) / g.pitch)
+    if e.kind is .Wheel { dx, dy, precise } {
+        e.kind = .Wheel { dx: dx / g.cell, dy: dy / g.pitch, precise }
+    }
+    e
+}
+
+/// A single stable input surface. The clipped column is a virtual viewport:
+/// scrolling and caret reveal share offsets rather than competing with Scroll.
+@inline
+pub fn draw<Msg>(b: Buffer, mut v: ui.View<Msg>, size: f32, send: |move ui.InputEvent| -> Msg) {
+    let g = grid(mut v, size, b.doc.text().line_count(), b.focused)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x15171a, 1.0)), clip_children: true })
+    v.col(b.path, ui.Box { h: .Fill, style }) { mut v => paint(b, mut v, g) }
+    v.on_input { move e =>
+        if route(b, e) { .Send(send(cells(move e, g))) } else { .Pass }
+    }
+}
+
+pub fn composing(b: Buffer) -> bool { !b.marked.is_empty() }
+
+@inline
+pub fn prompt<Msg>(b: Buffer, mut v: ui.View<Msg>, send: |move ui.InputEvent| -> Msg) {
+    let g = grid(mut v, 13.0, b.doc.text().line_count(), b.focused)
+    g.gutter = 9.0
+    let edge = if b.focused { 0x89e1bcu32 } else { 0x444850u32 }
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111315, 1.0)), clip_children: true,
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(edge, 1.0)), radius: 6.0 })
+    v.col(b.path, ui.Box { h: .Fixed(82.0), style }) { mut v =>
+        if !b.focused && contents(b).is_empty() {
+            v.spacer("inset", .Fixed(1.0), .Fixed(9.0))
+            v.text("hint", "  Give OpenCode a task", g.code)
+        } else { paint(b, mut v, g) }
+    }
+    v.on_input { move e =>
+        let submit = e.kind is .Key { key: .Enter, .. } && (e.mods.cmd || e.mods.ctrl)
+        if submit || route(b, e) { .Send(send(cells(move e, g))) } else { .Pass }
+    }
+}

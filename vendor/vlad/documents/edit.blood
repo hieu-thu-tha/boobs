@@ -1,0 +1,58 @@
+namespace documents
+
+@derive(Copy, Eq, Ord, Show) pub struct Revision { pub number: u64 }
+
+@derive(Eq, Show) pub struct Replacement { pub start: u64, pub end: u64, pub text: str }
+
+@derive(Eq, Show) pub struct Edit { priv base: Revision, priv replacements: Vec<Replacement> }
+
+@derive(Copy, Eq, Show) pub enum MalformedEdit {
+    Reversed { start: u64, end: u64 }
+    Overlapping { offset: u64 }
+}
+
+pub fn Edit.new(base: Revision, move replacements: Vec<Replacement>) -> Edit fails { MalformedEdit } {
+    for replacement in replacements {
+        if replacement.start > replacement.end {
+            fail .Reversed { start: replacement.start, end: replacement.end }
+        }
+    }
+    replacements.retain { replacement => has_effect(replacement) }
+    replacements.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    for index in 1..std.num.max(replacements.len(), 1) {
+        if replacements[index].start < replacements[index - 1].end {
+            fail .Overlapping { offset: replacements[index].start }
+        }
+    }
+    Edit { base, replacements }
+}
+
+pub fn Edit.base(edit: Edit) -> Revision { edit.base }
+
+pub fn Edit.replacements(edit: Edit) -> [Replacement] { edit.replacements.view_of() }
+
+pub fn Edit.is_empty(edit: Edit) -> bool { edit.replacements.is_empty() }
+
+pub fn Text.apply(mut text: Text, edit: Edit) fails { InvalidPosition } {
+    check_positions(text, edit.replacements)?
+    replace_all(mut text, edit.replacements)
+}
+
+priv fn revision_after(revision: Revision) -> Revision { Revision { number: revision.number + 1 } }
+
+priv fn has_effect(replacement: Replacement) -> bool {
+    replacement.start < replacement.end || !replacement.text.is_empty()
+}
+
+priv fn check_positions(text: Text, replacements: [Replacement]) fails { InvalidPosition } {
+    for replacement in replacements {
+        let _ = text.span(replacement.start, replacement.end)?
+    }
+}
+
+priv fn replace_all(mut text: Text, replacements: [Replacement]) {
+    for back in 1..=replacements.len() {
+        let index = replacements.len() - back
+        replace_bytes(mut text, replacements[index].start, replacements[index].end, replacements[index].text)
+    }
+}

@@ -1,0 +1,29 @@
+namespace markdown
+
+@derive(Copy, Eq, Show) pub struct Range { pub start: u64, pub end: u64 }
+
+pub fn Range.is_empty(range: Range) -> bool {
+    range.start >= range.end
+}
+
+pub fn Range.length(range: Range) -> u64 {
+    if range.is_empty() { 0 } else { range.end - range.start }
+}
+
+pub fn Range.touches(range: Range, position: u64) -> bool {
+    range.start <= position && position <= range.end
+}
+
+pub fn Range.text(range: Range, source: str) -> view str {
+    source[range.start..range.end]
+}
+
+@derive(Copy) priv struct Shift { priv removed: u64, priv inserted: u64 }
+
+priv fn shifted_position(position: u64, shift: Shift) -> u64 {
+    position + shift.inserted - shift.removed
+}
+
+priv fn shifted_range(range: Range, shift: Shift) -> Range {
+    Range { start: shifted_position(range.start, shift), end: shifted_position(range.end, shift) }
+}

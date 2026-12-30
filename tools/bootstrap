@@ -1,0 +1,46 @@
+#!/bin/sh
+# Install the verified toolchain beside the workspace. No system paths change.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .tools/sdk .build
+case "$(uname -sm)" in
+  'Darwin arm64')
+    blood=macos-arm64.tar.gz
+    bh=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    oc=darwin-arm64.zip
+    oh=241b846a3008c6b5ca091f50d9cedcfcebd21b298d51e9b83c451bb2821a055c ;;
+  'Linux x86_64')
+    blood=linux-x86_64.tar.gz
+    bh=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+    oc=linux-x64.tar.gz
+    oh=da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60 ;;
+  MINGW*|MSYS*)
+    blood=windows-x86_64.zip
+    bh=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    oc=windows-x64.zip
+    oh=f4c6984bf4c2a1992ddaba521ffb6d2010928257b625a73c503f7f793c0dd7fa ;;
+  *) echo 'Target requires macOS arm64, Linux x64 or Windows x64 Git Bash.' >&2; exit 2 ;;
+esac
+
+fetch() {
+  url=$1 file=.tools/$2 digest=$3 into=$4
+  if [ ! -f "$file" ]; then
+    curl -fLsS --retry 3 "$url" -o "$file.part"
+    mv "$file.part" "$file"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "$digest  $file" | sha256sum -c -
+  else
+    echo "$digest  $file" | shasum -a 256 -c -
+  fi
+  case "$file" in
+    *.zip) unzip -oq "$file" -d "$into" ;;
+    *) tar -xzf "$file" -C "$into" ;;
+  esac
+}
+fetch "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$blood" "blood-0.0.28-$blood" "$bh" .tools/sdk
+./blood --version
+if [ "${1:-}" = "--with-opencode" ]; then
+  fetch "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-$oc" "2.7.0-$oc" "$oh" .tools
+  .tools/opencode --version
+fi

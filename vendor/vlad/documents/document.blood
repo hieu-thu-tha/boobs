@@ -1,0 +1,196 @@
+namespace documents
+
+priv const REMEMBERED_REVISIONS: u64 = 1000
+
+@derive(Copy, Eq, Hash, Show) pub struct ClientId { pub number: u64 }
+
+@derive(Copy, Eq, Show) pub struct Stale { pub revision: Revision, pub oldest: Revision, pub newest: Revision }
+
+pub struct Document {
+    priv text: Text
+    priv byte_order_mark: ByteOrderMark
+    priv revision: Revision
+    priv changes: Vec<Vec<Shift>>
+    priv selections: Map<ClientId, Vec<Selection>>
+    priv history: History
+    priv state: TextState
+    priv newest_state: TextState
+    priv saved_state: Option<TextState>
+    priv disk: Option<Fingerprint>
+    priv conflict: Option<FileText>
+}
+
+pub fn Document.new() -> Document {
+    let document = document_holding(FileText { byte_order_mark: .Absent, content: "" })
+    document.saved_state = .Some(document.state)
+    document
+}
+
+pub fn Document.open(file: FileText) -> Document {
+    let document = document_holding(file)
+    document.saved_state = .Some(document.state)
+    document.disk = .Some(fingerprint_of(file))
+    document
+}
+
+pub fn Document.text(document: Document) -> view Text { document.text }
+
+pub fn Document.revision(document: Document) -> Revision { document.revision }
+
+pub fn Document.apply(
+    mut document: Document, client: ClientId, edit: Edit,
+) -> Edit fails { Stale, InvalidPosition } {
+    let replacements = rebased_to_now(document, edit)?
+    check_positions(document.text, replacements)?
+    if replacements.is_empty() { return Edit { base: document.revision, replacements } }
+    let gathered = gathered_step(mut document, client, replacements)
+    let selection = document.selection(client)
+    let state = document.state
+    let applied = commit(mut document, .Some(client), move replacements)
+    document.state = fresh_state(mut document)
+    match move gathered {
+        .Some(step) => record_gathered(mut document.history, move step),
+        .None => {
+            let step = UndoStep { replacements: applied.inverse, selection, state }
+            record_step(mut document.history, client, applied.edit.replacements, move step)
+        }
+    }
+    applied.edit
+}
+
+pub fn Document.undo(mut document: Document, client: ClientId) -> Option<Edit> {
+    let .Some(step) = take_last_step(mut document.history) else { return .None }
+    let replayed = replay(mut document, client, move step)
+    document.history.undone.push(replayed.inverse)
+    .Some(replayed.edit)
+}
+
+pub fn Document.redo(mut document: Document, client: ClientId) -> Option<Edit> {
+    let .Some(step) = (try document.history.undone.pop()).ok() else { return .None }
+    let replayed = replay(mut document, client, move step)
+    add_step(mut document.history, replayed.inverse)
+    .Some(replayed.edit)
+}
+
+pub fn Document.select(
+    mut document: Document, client: ClientId, revision: Revision, anchor: u64, head: u64,
+) fails { Stale, InvalidPosition } {
+    document.select_each(client, revision, [SelectionEnds { anchor, head }])?
+}
+
+pub fn Document.select_each(
+    mut document: Document, client: ClientId, revision: Revision, chosen: [SelectionEnds],
+) fails { Stale, InvalidPosition } {
+    let first_unseen = first_change_after(document, revision)?
+    let selections: Vec<Selection> = []
+    for ends in chosen {
+        let selection = Selection { anchor: Position { offset: ends.anchor }, head: Position { offset: ends.head } }
+        for index in first_unseen..document.changes.len() {
+            selection = moved_selection(selection, document.changes[index], .SomeoneElse)
+        }
+        let _ = document.text.position(selection.anchor.byte())?
+        let _ = document.text.position(selection.head.byte())?
+        selections.push(selection)
+    }
+    document.selections.insert(client, selections)
+}
+
+pub fn Document.selection(document: Document, client: ClientId) -> Option<Selection> {
+    document.selections(client).get_cloned(0)
+}
+
+pub fn Document.selections(document: Document, client: ClientId) -> Vec<Selection> {
+    document.selections.get_cloned(client) ?? []
+}
+
+pub fn Document.leave(mut document: Document, client: ClientId) {
+    let _ = document.selections.remove(client)
+}
+
+priv struct Applied { priv edit: Edit, priv inverse: Vec<Replacement> }
+
+priv struct Replayed { priv edit: Edit, priv inverse: UndoStep }
+
+priv fn document_holding(file: FileText) -> Document {
+    let state = TextState { number: 0 }
+    Document {
+        text: Text.new(file.content),
+        byte_order_mark: file.byte_order_mark,
+        revision: Revision { number: 0 },
+        changes: [],
+        selections: Map.new(),
+        history: empty_history(),
+        state,
+        newest_state: state,
+        saved_state: .None,
+        disk: .None,
+        conflict: .None,
+    }
+}
+
+priv fn commit(mut document: Document, author: Option<ClientId>, move replacements: Vec<Replacement>) -> Applied {
+    let shifts = shifts_of(replacements)
+    let inverse = inverse_of(document.text, replacements, shifts)
+    replace_all(mut document.text, replacements)
+    move_selections(mut document.selections, author, shifts)
+    remember_change(mut document.changes, move shifts)
+    let edit = Edit { base: document.revision, replacements }
+    document.revision = revision_after(document.revision)
+    Applied { edit, inverse }
+}
+
+priv fn inverse_of(text: Text, replacements: [Replacement], shifts: [Shift]) -> Vec<Replacement> {
+    let inverse = Vec.with_capacity<Replacement>(replacements.len())
+    for index in 0..replacements.len() {
+        let shift = shifts[index]
+        let removed = slice_of(text, shift.start, shift.end)
+        inverse.push(Replacement { start: shift.moved_start, end: moved_end(shift), text: removed })
+    }
+    inverse
+}
+
+priv fn move_selections(mut selections: Map<ClientId, Vec<Selection>>, author: Option<ClientId>, shifts: [Shift]) {
+    for client in selections.keys() {
+        let .Some(held) = selections.get_cloned(client) else { continue }
+        let mover = if author == .Some(client) { Mover.Author } else { Mover.SomeoneElse }
+        selections.insert(client, [moved_selection(selection, shifts, mover) for selection in held])
+    }
+}
+
+priv fn remember_change(mut changes: Vec<Vec<Shift>>, move shifts: Vec<Shift>) {
+    changes.push(move shifts)
+    if changes.len() > REMEMBERED_REVISIONS { changes.drop_front(1) }
+}
+
+priv fn fresh_state(mut document: Document) -> TextState {
+    document.newest_state = TextState { number: document.newest_state.number + 1 }
+    document.newest_state
+}
+
+priv fn replay(mut document: Document, client: ClientId, move step: UndoStep) -> Replayed {
+    let state = document.state
+    let selection = document.selection(client)
+    let target = step.selection
+    let target_state = step.state
+    let applied = commit(mut document, .Some(client), move step.replacements)
+    if target is .Some(restored) { document.selections.insert(client, [restored]) }
+    document.state = target_state
+    document.history.streak = .Broken
+    split_group(mut document.history)
+    Replayed { edit: applied.edit, inverse: UndoStep { replacements: applied.inverse, selection, state } }
+}
+
+priv fn first_change_after(document: Document, revision: Revision) -> u64 fails { Stale } {
+    let newest = document.revision
+    let oldest = Revision { number: newest.number - document.changes.len() }
+    if revision < oldest || revision > newest { fail Stale { revision, oldest, newest } }
+    revision.number - oldest.number
+}
+
+priv fn rebased_to_now(document: Document, edit: Edit) -> Vec<Replacement> fails { Stale } {
+    let replacements = edit.replacements.clone()
+    for index in first_change_after(document, edit.base)?..document.changes.len() {
+        replacements = rebased_replacements(replacements, document.changes[index], .After)
+    }
+    replacements
+}

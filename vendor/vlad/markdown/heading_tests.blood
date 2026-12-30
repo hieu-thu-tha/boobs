@@ -1,0 +1,43 @@
+namespace markdown
+
+priv fn second_level(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, toggle_heading(marked.document, marked.selection, HeadingLevel(2)))
+}
+
+test "a paragraph becomes a heading" {
+    assert second_level("a¦b") == "## a¦b"
+    assert second_level("- a¦") == "- ## a¦"
+    assert second_level("> a¦") == "> ## a¦"
+}
+
+test "only the line of the caret becomes a heading" {
+    assert second_level("a\nb¦\nc") == "a\n## b¦\nc"
+}
+
+test "a heading changes its level" {
+    assert second_level("#### a¦ ####") == "## a¦"
+}
+
+test "the same level again gives the paragraph back" {
+    assert second_level("## a¦") == "a¦"
+    assert second_level("a¦\n---") == "a¦"
+}
+
+test "an underlined heading becomes a marked one" {
+    assert second_level("a\nb¦\n===\nc") == "## a b¦\nc"
+}
+
+test "a heading starts on an empty line" {
+    assert second_level("¦") == "## ¦"
+    assert second_level("> ¦") == "> ## ¦"
+}
+
+test "every selected paragraph becomes a heading" {
+    assert second_level("«a\n\n# b»") == "## «a\n\n## b»"
+}
+
+test "cells and code take no heading" {
+    assert second_level("| a¦ |\n|---|") == "nothing happens"
+    assert second_level("```\na¦\n```") == "nothing happens"
+}

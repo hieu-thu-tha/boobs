@@ -1,0 +1,136 @@
+namespace markdown
+
+priv fn next(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, move_in_table(marked.document, marked.selection, .Next))
+}
+
+priv fn previous(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, move_in_table(marked.document, marked.selection, .Previous))
+}
+
+priv fn below(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, move_in_table(marked.document, marked.selection, .Below))
+}
+
+priv fn row_above(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .RowAbove))
+}
+
+priv fn row_below(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .RowBelow))
+}
+
+priv fn column_before(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .ColumnBefore))
+}
+
+priv fn column_after(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .ColumnAfter))
+}
+
+priv fn without_row(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .RemoveRow))
+}
+
+priv fn without_column(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .RemoveColumn))
+}
+
+priv fn centered(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_table(marked.document, marked.selection, .Align { alignment: .Center }))
+}
+
+test "the next cell is selected, over the end of the row too" {
+    assert next("| a¦ | b |\n|---|---|") == "| a | «b» |\n|---|---|"
+    assert next("| a | b¦ |\n|---|---|\n| c | d |") == "| a | b |\n|---|---|\n| «c» | d |"
+}
+
+test "the next cell after the last one is a new row" {
+    assert next("| a | b¦ |\n|---|---|") == "| a | b |\n|---|---|\n| ¦ |  |"
+    assert next("> | a¦ |\n> |---|") == "> | a |\n> |---|\n> | ¦ |"
+}
+
+test "the previous cell is selected, over the start of the row too" {
+    assert previous("| a | b |\n|---|---|\n| c¦ | d |") == "| a | «b» |\n|---|---|\n| c | d |"
+    assert previous("| a¦ |\n|---|") == "| «a» |\n|---|"
+}
+
+test "the cell below is selected in the same column" {
+    assert below("| a | b¦ |\n|---|---|\n| c | d |") == "| a | b |\n|---|---|\n| c | «d» |"
+}
+
+test "an escaped pipe does not end a cell" {
+    assert next("| a¦\\|b | c |\n|---|---|") == "| a\\|b | «c» |\n|---|---|"
+}
+
+test "a row of only a pipe is one empty cell" {
+    assert next("| a¦ |\n|---|\n|") == "| a |\n|---|\n|¦"
+    assert previous("| a |\n|---|\n|\n| b¦ |") == "| a |\n|---|\n|¦\n| b |"
+    assert next("| a |\n|---|\n|¦") == "| a |\n|---|\n|\n| ¦ |"
+    assert column_before("| a |\n|---|\n|¦") == "|  | a |\n|---|---|\n| ¦ |  |"
+    assert column_before("| a |\n|---|\n|¦|") == "|  | a |\n|---|---|\n| ¦ ||"
+    assert column_after("| a |\n|---|\n|¦") == "| a |  |\n|---|---|\n|| ¦ |"
+}
+
+test "a pipe inside code ends the cell unless it is escaped" {
+    assert next("| `a¦|b` |\n|---|---|") == "| `a|«b`» |\n|---|---|"
+}
+
+test "a row is added above" {
+    assert row_above("| a |\n|---|\n| b¦ |") == "| a |\n|---|\n| ¦ |\n| b |"
+    assert row_above("| a¦ |\n|---|") == "nothing happens"
+}
+
+test "a row is added below" {
+    assert row_below("| a¦ |\n|---|\n| b |") == "| a |\n|---|\n| ¦ |\n| b |"
+}
+
+test "a column is added before" {
+    assert column_before("| a¦ |\n|---|\n| b |") == "| ¦ | a |\n|---|---|\n|  | b |"
+}
+
+test "a column is added after" {
+    assert column_after("| a¦ |\n|:-:|\n| b |") == "| a | ¦ |\n|:-:|---|\n| b |  |"
+}
+
+test "a row is removed" {
+    assert without_row("| a |\n|---|\n| b¦ |\n| c |") == "| a |\n|---|\n| ¦c |"
+    assert without_row("| a¦ |\n|---|") == "nothing happens"
+}
+
+test "a column is removed" {
+    assert without_column("| a¦ | b |\n|---|:-:|\n| c | d |") == "| ¦b |\n|:-:|\n| d |"
+    assert without_column("| a¦ |\n|---|") == "nothing happens"
+}
+
+test "a table without outer pipes stays a table when a column is added at its end" {
+    assert column_after("a | b¦\n---|---\nc | d") == "a | b| ¦ |\n---|---|---|\nc | d|  |"
+}
+
+test "a table without outer pipes stays a table when a column is removed" {
+    assert without_column("a¦ | b\n---|---\nc | d") == "| ¦b\n|---\n| d"
+    assert without_column("a | b¦\n---|---\nc | d") == "¦a |\n---|\nc |"
+}
+
+test "removing a column keeps the row that had only that cell" {
+    assert without_column("| a¦ | b |\n|---|---|\nc\n| d | e |") == "| ¦b |\n|---|\n|\n| e |"
+}
+
+test "the only column of a table is not removed, whatever extra cells a row has" {
+    assert without_column("| a |\n|---|\n| b¦ | c |") == "nothing happens"
+    assert without_column("| a |\n|---|\n| b | c¦ |") == "| a |\n|---|\n| ¦b |"
+}
+
+test "a column is aligned" {
+    assert centered("| a | b¦ |\n|---|---|") == "| a | b¦ |\n|---|:---:|"
+}

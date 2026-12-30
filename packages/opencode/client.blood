@@ -1,0 +1,47 @@
+namespace opencode
+
+@derive(Eq) pub struct SessionId { pub value: str = "" }
+pub struct Connection {
+    pub base: str = ""
+    pub password: str = ""
+    pub generation: u64 = 0
+}
+@derive(Copy, Eq) pub enum Action {
+    Attach, Sessions, Active, Models, Create, Messages, Rename, Archive, Restore,
+    Prompt, Interrupt, Permissions, Forms, Allow, Reject, Answer
+}
+pub struct Request {
+    pub connection: Connection
+    pub action: Action
+    pub session: SessionId = SessionId {}
+    pub directory: str = ""
+    pub text: str = ""
+    pub request_id: str = ""
+    pub cursor: str = ""
+    pub model: str = ""
+}
+@derive(Copy, Eq) pub enum Kind {
+    Connected, Disconnected, Reply, Error, Session, Active, Model, Message,
+    Started, Delta, ToolCalled, ToolSuccess, ToolFailed, Usage, Interrupted,
+    Failed, Succeeded, Permission, Form, StepAborted
+}
+pub struct Event {
+    pub generation: u64
+    pub kind: Kind
+    pub action: Action = .Attach
+    pub session: SessionId = SessionId {}
+    pub connection: Option<Connection> = .None
+    pub message_id: str = ""
+    pub part: u64 = 0
+    pub seq: u64 = 0
+    pub text: str = ""
+    pub role: str = ""
+    pub request_id: str = ""
+    pub cursor: str = ""
+    pub archived: bool = false
+    pub model: str = ""
+    pub status: u64 = 0
+    // Ephemeral deltas have an event ID, but no durable sequence number.
+    pub event_id: str = ""
+    pub outcome: str = ""
+}

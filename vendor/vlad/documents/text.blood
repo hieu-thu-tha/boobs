@@ -1,0 +1,71 @@
+namespace documents
+
+pub struct Text { priv chunks: Vec<Chunk>, priv length: u64, priv line_breaks: u64 }
+
+pub fn Text.new(content: str) -> Text {
+    let chunks = chunks_of(content)
+    Text { chunks, length: content.len(), line_breaks: std.bytes.count_byte(content, '\n') }
+}
+
+pub fn Text.len(text: Text) -> u64 { text.length }
+
+pub fn Text.is_empty(text: Text) -> bool { text.length == 0 }
+
+pub fn Text.line_count(text: Text) -> u64 { text.line_breaks + 1 }
+
+pub fn Text.to_str(text: Text) -> str { slice_of(text, 0, text.length) }
+
+pub fn Text.slice(text: Text, span: Span) -> str {
+    slice_of(text, span.start().byte(), span.end().byte())
+}
+
+pub fn Text.holds(text: Text, content: str) -> bool {
+    if text.length != content.len() { return false }
+    let bytes: [u8] = content
+    let at: u64 = 0
+    for chunk in text.chunks {
+        let end = at + chunk.bytes.len()
+        if !std.bytes.eq(chunk.bytes.view_of(), bytes[at..end]) { return false }
+        at = end
+    }
+    true
+}
+
+priv fn slice_of(text: Text, start: u64, end: u64) -> str {
+    let gathered = bytes_between(text, start, end)
+    gathered.into_str() catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn bytes_between(text: Text, start: u64, end: u64) -> std.bytes.Bytes {
+    let gathered = std.bytes.Bytes.with_capacity(end - start)
+    let place = place_of(text.chunks, start)
+    let remaining = end - start
+    let inside = place.inside
+    let index = place.chunk
+    while remaining > 0 {
+        let bytes = text.chunks[index].bytes.view_of()
+        let taken = std.num.min(remaining, bytes.len() - inside)
+        gathered.push_bytes(bytes[inside..inside + taken])
+        remaining -= taken
+        inside = 0
+        index += 1
+    }
+    gathered
+}
+
+priv fn is_character_boundary(text: Text, byte: u64) -> bool {
+    if byte == text.length { return true }
+    let place = place_of(text.chunks, byte)
+    starts_character(text.chunks[place.chunk].bytes.byte(place.inside))
+}
+
+priv fn replace_bytes(mut text: Text, start: u64, end: u64, inserted: str) {
+    let removed_breaks = replace_in_chunks(mut text.chunks, start, end, inserted)
+    text.length = text.length - (end - start) + inserted.len()
+    text.line_breaks = text.line_breaks - removed_breaks + std.bytes.count_byte(inserted, '\n')
+}

@@ -1,0 +1,67 @@
+name: Blood quality
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-quality-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Blood format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check first-party Blood sources
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 tools/blood-format.py
+          else
+            python3 tools/blood-format.py --base "${BASE:?Missing event base SHA}"
+          fi
+
+  lint:
+    name: Blood check and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified Blood 0.0.28 for this job
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          url=https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 --max-time 240 "$url" -o blood.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood.tar.gz" | sha256sum -c -
+          mkdir -p blood-tool
+          tar -xzf blood.tar.gz -C blood-tool
+          echo "$RUNNER_TEMP/blood-tool" >> "$GITHUB_PATH"
+      - name: Verify compiler and locked dependencies
+        run: |
+          set -euo pipefail
+          [[ -f workspace.blood ]] || { echo "Missing root workspace.blood"; exit 1; }
+          git ls-files --error-unmatch package.lock
+          [[ -f package.lock && ! -L package.lock ]] || { echo "Missing regular package.lock"; exit 1; }
+          blood --version
+          blood --version | grep -Eq '^blood 0[.]0[.]28([[:space:]]|$)'
+          blood pkg fetch
+          git diff --exit-code HEAD -- package.lock
+          blood --frozen pkg lock
+          git diff --exit-code HEAD -- package.lock
+      - run: blood --frozen check
+      - run: blood --frozen lint
+      - run: git diff --exit-code HEAD -- package.lock

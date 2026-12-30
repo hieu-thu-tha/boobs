@@ -1,0 +1,79 @@
+namespace boobs.gaze
+
+test "gaze defaults to Public, replay covers wide zones, blink, loss and recovery" {
+    let s = State {}
+    assert s.status == "Public" && !s.live && !s.valid && s.target == 0
+    let stream = Stream { state: State { generation: 4, status: "Replay" }, tracking: true }
+    for seq in 1..=65 {
+        let now = seq * 100
+        assert accept(mut stream, synthetic(seq, 4, now), now)?
+        assert !stream.state.live
+        if seq == 1 || seq == 65 { assert stream.state.valid && stream.state.zone == "Left" }
+        if seq == 13 { assert stream.state.zone == "Neutral" }
+        if seq == 15 { assert !stream.state.valid && stream.state.zone == "Blink" }
+        if seq == 29 { assert stream.state.valid && stream.state.zone == "Right" }
+        if seq == 59 { assert !stream.state.valid && stream.state.zone == "Lost" }
+    }
+}
+
+test "gaze worker accepts Off during replay, survives missing model and closes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs } {
+        let input = std.sync.Channel.new<Command>(4)
+        let output = std.sync.Channel.new<Event>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        scope {
+            let task = fork { provide { std.sys.Env.Empty } { worker(input, output) } }
+            defer input.close()
+            assert input.try_send(Command { action: .Replay, generation: 1 }).is_ok()
+            let s = State {}
+            let .Ok(event) = output.recv_timeout(2_000_000_000) else { assert false; return }
+            apply(mut s, event)
+            assert s.status == "Replay" && s.valid && !s.live
+            assert input.try_send(Command { action: .Off, generation: 2 }).is_ok()
+            s = State { generation: 2 }
+            let .Ok(off) = output.recv_timeout(2_000_000_000) else { assert false; return }
+            apply(mut s, off)
+            assert s.status == "Public" && !s.valid && !s.live
+            assert input.try_send(Command { action: .Start, generation: 3 }).is_ok()
+            let .Ok(failure) = output.recv_timeout(2_000_000_000) else { assert false; return }
+            apply(mut s, failure)
+            assert !s.live && s.status.contains("MODEL")
+            input.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "gaze snapshots replace pending points and cannot revive an older generation" {
+    provide { std.sys.Clock.Fixed } {
+        let output = std.sync.Channel.new<Event>(1)
+        defer std.sync.Channel.release(move output)
+        publish(output, State { generation: 3, live: true, valid: true })
+        publish(output, State { generation: 3, status: "Paused" })
+        assert output.len() == 1
+        let e = output.recv()?
+        let s = State { generation: 3 }
+        apply(mut s, e)
+        assert s.status == "Paused" && !s.valid && !s.live
+        s = State { generation: 4 }
+        apply(mut s, e)
+        assert s.status == "Public"
+        apply(mut s, Event { state: State { generation: 4, valid: true }, expires_ns: 0 })
+        assert !s.valid && s.zone == "Lost"
+    }
+}
+
+test "gaze launch uses explicit local interpreter, isolated imports and exact environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("UNRELATED", "omit")
+        std.sys.Env.Test.set("PYTHONPATH", "/wrong")
+        let cmd = launch_command("/app/tools/gaze", "/local/task")
+        assert cmd.cwd == "/app/tools/gaze"
+        assert cmd.program.contains(".venv")
+        assert cmd.args[0] == "-I"
+        let env = cmd.env ?? []
+        assert env.len() == 1
+        assert env[0] == "EYETRAX_FACE_LANDMARKER_MODEL=/local/task"
+    }
+}

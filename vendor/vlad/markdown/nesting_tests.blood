@@ -1,0 +1,55 @@
+namespace markdown
+
+priv fn tab(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_nesting(marked.document, marked.selection, .Deeper))
+}
+
+priv fn shift_tab(text: str) -> str {
+    let marked = marked(text)
+    after_edit(marked, change_nesting(marked.document, marked.selection, .Shallower))
+}
+
+test "Tab nests an item under the item above" {
+    assert tab("- a\n- b¦") == "- a\n  - b¦"
+    assert tab("1. a\n2. b¦\n3. c") == "1. a\n   1. b¦\n2. c"
+    assert tab("10. a\n11. b¦") == "10. a\n    1. b¦"
+}
+
+test "Tab continues the numbers of the nested list it joins" {
+    assert tab("1. a\n   1. b\n2. c¦\n3. d") == "1. a\n   1. b\n   2. c¦\n2. d"
+}
+
+test "Tab on the first item changes nothing" {
+    assert tab("- a¦\n- b") == "- a¦\n- b"
+}
+
+test "Tab takes the nested items along" {
+    assert tab("- a\n- b¦\n  - c\n- d") == "- a\n  - b¦\n    - c\n- d"
+}
+
+test "Tab moves every selected item" {
+    assert tab("- a\n- «b\n- c»") == "- a\n  - «b\n  - c»"
+}
+
+test "Tab outside a list is left to the editor" {
+    assert tab("a¦") == "nothing happens"
+    assert tab("```\n- a¦\n```") == "nothing happens"
+}
+
+test "Tab nests inside a quote" {
+    assert tab("> - a\n> - b¦") == "> - a\n>   - b¦"
+}
+
+test "Shift+Tab moves an item to the parent list and renumbers it" {
+    assert shift_tab("1. a\n   1. b¦\n2. c") == "1. a\n2. b¦\n3. c"
+    assert shift_tab("- a\n  - b¦") == "- a\n- b¦"
+}
+
+test "Shift+Tab restarts the numbers of the items left behind" {
+    assert shift_tab("1. a\n   1. b¦\n   2. c") == "1. a\n2. b¦\n   1. c"
+}
+
+test "Shift+Tab at the outer level changes nothing" {
+    assert shift_tab("- a¦") == "- a¦"
+}

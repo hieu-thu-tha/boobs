@@ -1,0 +1,74 @@
+namespace markdown
+
+priv struct Draft { priv written: Vec<Line>, priv lines: Vec<str> }
+
+priv fn draft_of(source: str, range: Range) -> Draft {
+    let written: Vec<Line> = []
+    let lines: Vec<str> = []
+    let line = line_containing(source, range.start)
+    loop {
+        written.push(line)
+        lines.push(source[line.start..line.end].clone())
+        if line.next >= range.end || line.next == line.end { break }
+        line = line_at(source, line.next)
+    }
+    Draft { written: move written, lines: move lines }
+}
+
+priv fn draft_index(draft: Draft, position: u64) -> u64 {
+    let index: u64 = 0
+    while index + 1 < draft.written.len() && draft.written[index].next <= position {
+        index += 1
+    }
+    index
+}
+
+priv fn draft_edit(source: str, draft: Draft, selection: Selection) -> Edit {
+    let replacements: Vec<Replacement> = []
+    for index in 0..draft.lines.len() {
+        let line = draft.written[index]
+        let written = source[line.start..line.end].clone()
+        if written != draft.lines[index] { replacements.push(line_replacement(line, written, draft.lines[index])) }
+    }
+    let moved = Selection {
+        anchor: drafted_position(draft, replacements, selection.anchor),
+        head: drafted_position(draft, replacements, selection.head),
+    }
+    Edit { replacements: move replacements, selection: moved }
+}
+
+priv fn line_replacement(line: Line, written: str, drafted: str) -> Replacement {
+    let shortest = std.num.min(written.len(), drafted.len())
+    let shared_end: u64 = 0
+    while shared_end < shortest && written.byte(written.len() - shared_end - 1) == drafted.byte(drafted.len() - shared_end - 1) {
+        shared_end += 1
+    }
+    while !written.is_char_boundary(written.len() - shared_end) {
+        shared_end -= 1
+    }
+    Replacement {
+        range: Range { start: line.start, end: line.end - shared_end },
+        text: drafted[..drafted.len() - shared_end].clone(),
+    }
+}
+
+priv fn drafted_position(draft: Draft, replacements: [Replacement], position: u64) -> u64 {
+    let index = draft_index(draft, position)
+    let line = draft.written[index]
+    if position < line.start || position > line.end { return position_after(replacements, position) }
+    let start = position_after_lines_before(replacements, line.start)
+    let from_end = line.end - position
+    let length = draft.lines[index].len()
+    start + length - std.num.min(from_end, length)
+}
+
+priv fn position_after_lines_before(replacements: [Replacement], line_start: u64) -> u64 {
+    let inserted: u64 = 0
+    let removed: u64 = 0
+    for replacement in replacements {
+        if replacement.range.start >= line_start { break }
+        inserted += replacement.text.len()
+        removed += replacement.range.length()
+    }
+    line_start + inserted - removed
+}

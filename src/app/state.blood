@@ -1,0 +1,329 @@
+namespace boobs
+
+@derive(Copy, Eq) enum Window { Main }
+@derive(Copy, Eq) enum Panel { None, Project, Connection, New, Rename, Find, Gaze, Quit, Conflict, Close }
+enum Msg {
+    Tick, Quit, Exit, Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
+    Value(str), Url(str), Pair, Password, ToggleDiff, Refresh, Folder(str), File(str),
+    Tab(u64), Close, Save, Overwrite, Reload, Edit(ui.InputEvent), Undo, Redo, Find,
+    Search(str), Session(u64), Create, Rename, Archive, Archived, More, Earlier,
+    Compose(ui.InputEvent), Send, Stop(opencode.SessionId), Copy(str), Model, Narrow, Wide, Larger, Smaller,
+    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera, Dismiss
+}
+
+struct App {
+    prefs: boobs.settings.Preferences
+    agent: boobs.sync.State = boobs.sync.State {}
+    composer: boobs.editor.Buffer = boobs.editor.open_file("compose", "")
+    composer_id: str = ""
+    panel: Panel = .None
+    value: str = ""
+    url: str = ""
+    search: str = ""
+    archived: bool = false
+    notice: str = ""
+    window: ui.WindowInfo = ui.WindowInfo { w: 1270.0, h: 800.0 }
+    host: u64 = 0
+    ticks: u64 = 0
+    revision: u64 = 0
+    files: Vec<boobs.workspace.Entry> = []
+    directory: str = ""
+    tabs: Vec<boobs.editor.Buffer> = []
+    tab: u64 = 0
+    diff: bool = false
+    patch: Vec<str> = []
+    git: Vec<str> = []
+    branch: str = ""
+    conflict_path: str = ""
+    work: Vec<boobs.workspace.Request> = []
+    gaze: boobs.gaze.State = boobs.gaze.State {}
+    camera: Vec<boobs.gaze.Command> = []
+    generation: u64 = 0
+    step: u64 = 0
+}
+
+fn unsaved(a: App) -> bool {
+    for doc in a.tabs { if boobs.editor.dirty(doc) { return true } }
+    false
+}
+
+fn filename(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+fn reconcile_composer(mut a: App) {
+    let i = a.agent.selected
+    if i >= a.agent.sessions.len() { a.composer_id = ""; return }
+    let t = a.agent.sessions[i]
+    if a.composer_id != t.id.value || boobs.editor.contents(a.composer) != t.draft {
+        a.composer_id = t.id.value.clone()
+        a.composer = boobs.editor.open_file("composer-${t.id.value}", t.draft)
+    }
+}
+
+fn disk(mut a: App, action: boobs.workspace.Action, path: str = "") {
+    a.work.push(boobs.workspace.Request {
+        root: a.prefs.root.clone(), path: path.clone(), generation: a.revision, action
+    })
+}
+
+fn persist(mut a: App) {
+    a.work.push(boobs.workspace.Request {
+        root: a.prefs.root.clone(), action: .Preferences, prefs: a.prefs.clone(), generation: a.revision
+    })
+}
+
+fn open_project(mut a: App, path: str) {
+    if unsaved(a) { a.notice = "Save or close edited files before changing projects."; return }
+    if !std.path.OsPath.from_str(path).is_absolute() { a.notice = "Enter an absolute folder path."; return }
+    let root = std.path.normalize(path)
+    a.revision += 1
+    a.prefs.root = root.clone()
+    a.directory = root.clone()
+    a.files.clear()
+    a.tabs.clear()
+    a.git.clear()
+    a.patch.clear()
+    a.branch = ""
+    a.tab = 0
+    a.diff = false
+    a.panel = .None
+    a.notice = ""
+    a.search = ""
+    a.archived = false
+    boobs.sync.project(mut a.agent, root)
+    disk(mut a, .List, root)
+    disk(mut a, .Diff)
+}
+
+fn save(mut a: App, force: bool) {
+    if a.tab >= a.tabs.len() { return }
+    let doc = a.tabs[a.tab]
+    if force && doc.path != a.conflict_path { return }
+    a.work.push(boobs.workspace.Request { action: .Save, generation: a.revision,
+        root: a.prefs.root.clone(), path: doc.path.clone(), text: boobs.editor.contents(doc),
+        original: doc.original.clone(), force })
+    a.panel = .None
+}
+
+fn file_index(a: App, path: str) -> Option<u64> {
+    for i in 0..a.tabs.len() { if a.tabs[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn result(mut a: App, e: boobs.workspace.Event) {
+    if e.generation != a.revision { return }
+    if e.conflict {
+        if file_index(a, e.path) is .Some(i) {
+            a.tab = i
+            a.conflict_path = e.path.clone()
+            a.panel = .Conflict
+        }
+        return
+    }
+    if !e.error.is_empty() {
+        if e.action == .Diff { a.branch = "No Git"; a.patch = [e.error.clone()] }
+        else { a.notice = e.error.clone() }
+        return
+    }
+    match e.action {
+        .List => {
+            a.files = e.entries.clone()
+            a.directory = e.path.clone()
+            if e.path == a.prefs.root {
+                let recent: Vec<str> = [e.path.clone()]
+                for p in a.prefs.recent {
+                    if p != e.path && recent.len() < 6 { recent.push(p.clone()) }
+                }
+                a.prefs.recent = move recent
+                persist(mut a)
+            }
+        }
+        .Read => {
+            let doc = boobs.editor.open_file(e.path, e.text)
+            if file_index(a, e.path) is .Some(i) {
+                if boobs.editor.dirty(a.tabs[i]) && a.conflict_path != e.path { return }
+                a.tabs[i] = move doc
+                a.tab = i
+            } else {
+                a.tab = a.tabs.len()
+                a.tabs.push(move doc)
+            }
+            a.conflict_path = ""
+            a.diff = false
+        }
+        .Save => {
+            if file_index(a, e.path) is .Some(i) { boobs.editor.saved(mut a.tabs[i], e.text) }
+            a.conflict_path = ""
+            a.notice = "Saved ${filename(e.path)}"
+            disk(mut a, .Diff)
+        }
+        .Diff => { a.branch = e.branch.clone(); a.patch = e.text.lines(); a.git = e.status.lines() }
+        .Preferences => ()
+    }
+}
+
+fn gaze_command(mut a: App, action: boobs.gaze.Action) {
+    if action == .Off || action == .Replay || action == .Start || action == .Calibrate {
+        a.generation += 1
+        a.step = 0
+        a.gaze = boobs.gaze.State { generation: a.generation }
+    }
+    if action == .Target { a.step = a.gaze.target }
+    a.camera.push(boobs.gaze.Command {
+        action, generation: a.generation, device: a.prefs.device, target: a.step
+    })
+}
+
+fn clipboard(host: u64) -> str needs { ui.WindowHost } {
+    let bytes = Vec.filled<u8>(4096, 0)
+    let n = ui.WindowHost.clipboard_read(host, mut bytes.items.slice_mut(0, bytes.len()))
+    if n == 0 || n >= 4096 { return "" }
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}
+
+fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host } {
+    let has_tab = a.tab < a.tabs.len()
+    let i = a.agent.selected
+    let selected = i < a.agent.sessions.len()
+    match move msg {
+        .Tick => {
+            a.ticks += 1
+            if a.agent.retry > 0 {
+                a.agent.retry -= 1
+                if a.agent.retry == 0 { a.agent.subscribe = true }
+            }
+        }
+        .Exit => cmds.quit()
+        .Quit => if unsaved(a) { a.panel = .Quit } else { cmds.quit() }
+        .Resize(info) => {
+            if a.gaze.live && (a.window.w != info.w || a.window.h != info.h || a.window.scale != info.scale) {
+                gaze_command(mut a, .Calibrate)
+            }
+            a.window = info
+        }
+        .Show(panel) => {
+            a.panel = panel
+            a.value = if panel == .Project { a.prefs.root.clone() }
+                else if panel == .Rename && selected { a.agent.sessions[i].title.clone() }
+                else { "" }
+            a.notice = ""
+            a.agent.error = ""
+        }
+        .Dismiss => { a.notice = ""; a.agent.error = "" }
+        .Browse => {
+            let files = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a project"), can_choose_files: false, can_choose_directories: true
+            }) ?? { a.panel = .Project; a.notice = "Enter the project path instead."; return }
+            if files is .Some(paths) { if !paths.is_empty() { open_project(mut a, paths[0]) } }
+        }
+        .Project(path) => open_project(mut a, path)
+        .Open => { let path = a.value.trim(); open_project(mut a, path) }
+        .Value(value) => a.value = move value
+        .Url(value) => a.url = move value
+        .Pair => {
+            let url = clipboard(a.host)
+            if !url.contains("/auth/connect/") { a.notice = "Copy the link from opencode pair first."; return }
+            boobs.sync.attach(mut a.agent, url, "")
+            a.panel = .None
+        }
+        .Password => {
+            let password = clipboard(a.host)
+            if password.is_empty() { a.notice = "Copy the server password first."; return }
+            boobs.sync.attach(mut a.agent, a.url, password)
+            a.panel = .None
+        }
+        .Rail => { a.prefs.rail = !a.prefs.rail; persist(mut a) }
+        .Narrow => { a.prefs.pane = std.num.max(320u64, a.prefs.pane - 40); persist(mut a) }
+        .Wide => { a.prefs.pane = std.num.min(800u64, a.prefs.pane + 40); persist(mut a) }
+        .Smaller => { a.prefs.font = std.num.max(10u64, a.prefs.font - 1); persist(mut a) }
+        .Larger => { a.prefs.font = std.num.min(26u64, a.prefs.font + 1); persist(mut a) }
+        .ToggleDiff => {
+            a.diff = !a.diff
+            if a.diff { disk(mut a, .Diff) }
+        }
+        .Refresh => { let path = a.directory.clone(); disk(mut a, .List, path); disk(mut a, .Diff) }
+        .Folder(path) => disk(mut a, .List, path)
+        .File(path) => {
+            if file_index(a, path) is .Some(ix) { a.tab = ix; a.diff = false }
+            else { disk(mut a, .Read, path) }
+        }
+        .Tab(ix) => { if ix < a.tabs.len() { a.tab = ix; a.diff = false } }
+        .Close => if has_tab {
+            if a.panel != .Close && boobs.editor.dirty(a.tabs[a.tab]) { a.panel = .Close; return }
+            let _ = a.tabs.remove(a.tab) ?? return
+            if a.tab > 0 { a.tab -= 1 }
+            a.panel = .None
+        }
+        .Save => save(mut a, false)
+        .Overwrite => save(mut a, true)
+        .Reload => {
+            let path = a.conflict_path.clone()
+            disk(mut a, .Read, path)
+            a.panel = .None
+        }
+        .Edit(e) => if has_tab { boobs.editor.input(mut a.tabs[a.tab], e, a.host) }
+        .Undo => if has_tab { boobs.editor.undo(mut a.tabs[a.tab]) }
+        .Redo => if has_tab { boobs.editor.redo(mut a.tabs[a.tab]) }
+        .Find => if has_tab { boobs.editor.find(mut a.tabs[a.tab], a.value) }
+        .Search(text) => a.search = move text
+        .Session(ix) => { boobs.sync.select_session(mut a.agent, ix); a.value = "" }
+        .Archived => a.archived = !a.archived
+        .Create => {
+            if a.prefs.root.is_empty() { a.panel = .Project; return }
+            if !a.agent.online { a.panel = .Connection; return }
+            if a.value.trim().is_empty() { a.notice = "Enter a session title."; return }
+            boobs.sync.request(mut a.agent, .Create, opencode.SessionId {}, a.value.trim())
+            a.panel = .None
+            a.search = ""
+            a.archived = false
+        }
+        .Rename | .Archive => if selected {
+            let id = a.agent.sessions[i].id.clone()
+            let action: opencode.Action = if a.panel == .Rename { .Rename }
+                else if a.agent.sessions[i].archived { .Restore } else { .Archive }
+            boobs.sync.request(mut a.agent, action, id, a.value)
+            a.panel = .None
+        }
+        .More => {
+            let cursor = a.agent.cursor.clone()
+            boobs.sync.request(mut a.agent, .Sessions, opencode.SessionId {}, "", "", cursor)
+        }
+        .Earlier => boobs.sync.history(mut a.agent, i, true)
+        .Compose(e) => if selected && a.composer_id == a.agent.sessions[i].id.value {
+            if e.kind is .Key { key: .Enter, .. } && (e.mods.cmd || e.mods.ctrl) {
+                if !boobs.editor.composing(a.composer) { cmds.send(.Send) }
+            } else {
+                boobs.editor.input(mut a.composer, e, a.host)
+                a.agent.sessions[i].draft = boobs.editor.contents(a.composer)
+            }
+        }
+        .Send => if !boobs.editor.composing(a.composer) {
+            boobs.sync.send(mut a.agent)
+            reconcile_composer(mut a)
+        }
+        .Stop(id) => boobs.sync.stop(mut a.agent, id)
+        .Copy(text) => { let _ = ui.WindowHost.clipboard_write(a.host, std.bytes.of_str(text)) }
+        .Model => {
+            let next = ""
+            if a.agent.model.is_empty() && !a.agent.models.is_empty() { next = a.agent.models[0].clone() }
+            else {
+                for n in 0..a.agent.models.len() {
+                    if a.agent.models[n] == a.agent.model && n + 1 < a.agent.models.len() {
+                        next = a.agent.models[n+1].clone()
+                    }
+                }
+            }
+            a.agent.model = move next
+        }
+        .Reply { action, rid } => if selected {
+            let id = a.agent.sessions[i].id.clone()
+            boobs.sync.request(mut a.agent, action, id, a.value, rid)
+            a.value = ""
+        }
+        .Gaze(action) => gaze_command(mut a, action)
+        .Camera => {
+            gaze_command(mut a, .Off)
+            a.prefs.device = (a.prefs.device + 1) % 8
+            persist(mut a)
+        }
+    }
+}

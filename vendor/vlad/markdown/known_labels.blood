@@ -1,0 +1,118 @@
+namespace markdown
+
+priv fn top_blocks(source: str, scan: Scan, known: Map<str, u64>, labels: Vec<Vec<str>>) -> Vec<TopBlock> {
+    let building = Building { source, scan, labels: known }
+    let blocks: Vec<TopBlock> = []
+    for index in scan.nodes[ROOT].children {
+        blocks.push(TopBlock {
+            block: build_block(building, index),
+            line_start: scan.nodes[index].line_start,
+            begins: scan.nodes[index].begins,
+            labels: labels[blocks.len()].clone(),
+        })
+    }
+    blocks
+}
+
+priv fn labels_of_blocks(scan: Scan, source: str) -> Vec<Vec<str>> {
+    let labels: Vec<Vec<str>> = []
+    for index in scan.nodes[ROOT].children {
+        let own: Vec<str> = []
+        collect_labels(scan, source, index, mut own)
+        labels.push(move own)
+    }
+    labels
+}
+
+priv fn collect_labels(scan: Scan, source: str, index: u64, mut labels: Vec<str>) {
+    match scan.nodes[index].kind {
+        .Definition { label, .. } => labels.push(label_key(label.text(source))),
+        .Footnote { label } => labels.push(footnote_key(label.text(source))),
+        _ => {},
+    }
+    for child in scan.nodes[index].children {
+        collect_labels(scan, source, child, mut labels)
+    }
+}
+
+priv fn holds_any(labels: Vec<Vec<str>>) -> bool {
+    for own in labels {
+        if !own.is_empty() { return true }
+    }
+    false
+}
+
+fn Document.has_labels_in(document: Document, blocks: Range) -> bool {
+    for index in blocks.start..blocks.end {
+        let place = document.place(index)
+        if !document.stretches[place.stretch].blocks[place.within].labels.is_empty() { return true }
+    }
+    false
+}
+
+fn Document.exchange_labels(mut document: Document, replaced: Range, labels: Vec<Vec<str>>) -> Vec<str> {
+    let gone: Vec<str> = []
+    for index in replaced.start..replaced.end {
+        let place = document.place(index)
+        for label in document.stretches[place.stretch].blocks[place.within].labels {
+            gone.push(label.clone())
+        }
+    }
+    let changed: Vec<str> = []
+    for own in labels {
+        for label in own {
+            let count = document.labels.get_cloned(label) ?? 0
+            if count == 0 { changed.push(label.clone()) }
+            document.labels.insert(label.clone(), count + 1)
+        }
+    }
+    for label in gone {
+        let count = document.labels.get_cloned(label) ?? 1
+        if count > 1 {
+            document.labels.insert(label.clone(), count - 1)
+            continue
+        }
+        let _ = document.labels.remove(label)
+        if changed.contains(label) { changed.retain { other => other != label } } else { changed.push(label.clone()) }
+    }
+    changed
+}
+
+fn Document.build_again_where_named(mut document: Document, changed: Vec<str>) {
+    if changed.is_empty() { return }
+    let from: u64 = 0
+    loop {
+        let start = std.text.find_from(document.source, "[", from) ?? document.read_end
+        if start >= document.read_end { break }
+        from = start + 1
+        let end = label_end(document.source, start + 1)
+        if !changed.contains(key_between_brackets(document.source[start + 1..end])) { continue }
+        let .Some(index) = document.block_at(start) else { continue }
+        document.build_again(index)
+        from = std.num.max(from, document.range(index).end)
+    }
+}
+
+priv fn key_between_brackets(text: str) -> str {
+    if text.starts_with("^") { footnote_key(text[1..]) } else { label_key(text) }
+}
+
+priv fn label_end(source: str, start: u64) -> u64 {
+    let limit = std.num.min(start + LONGEST_LABEL + 1, source.len())
+    let end = start
+    while end < limit && source.byte(end) != ']' && source.byte(end) != '[' {
+        end += if source.byte(end) == '\\' && end + 1 < limit { 2 } else { 1 }
+    }
+    source.floor_char_boundary(std.num.min(end, limit))
+}
+
+fn Document.build_again(mut document: Document, index: u64) {
+    let first = document.fresh_block_at_or_before(index)
+    let next = if index + 1 < document.count() { document.line_start(index + 1) } else { document.read_end }
+    let Scanned { scan, .. } = scan_blocks(document.source, document.line_start(first)) { start => start >= next }
+    let building = Building { source: document.source, scan, labels: document.labels }
+    let block = build_block(building, scan.nodes[ROOT].children[index - first])
+    let place = document.place(index)
+    shift_block(mut block, Shift { removed: document.stretches[place.stretch].at, inserted: 0 })
+    document.stretches[place.stretch].blocks[place.within].block = move block
+}

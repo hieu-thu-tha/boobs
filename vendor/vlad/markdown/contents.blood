@@ -1,0 +1,10 @@
+namespace markdown
+
+pub fn Document.is_contents(document: Document, index: u64) -> bool {
+    let range = document.range(index)
+    if range.length() > LONGEST_CONTENTS { return false }
+    let text = range.text(document.source()).trim().lower()
+    (text == "[toc]" || text == "[[toc]]") && document.block(index).content is .Paragraph { .. }
+}
+
+priv const LONGEST_CONTENTS: u64 = 16
