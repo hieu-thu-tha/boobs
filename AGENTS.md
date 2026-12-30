@@ -32,6 +32,19 @@ architecture, tooling, and programming language decision point.
   implementation, reversible probes, and independent work within those choices.
   If new evidence changes the tradeoff, bring it back to the user.
 
+## Native UI changes
+
+Before any UI change, read [DESIGN.md](DESIGN.md), load
+[`boobs-impeccable`](.agents/skills/boobs-impeccable/SKILL.md) as the primary
+UI engineering skill and consult [desktop-shell](.agents/skills/desktop-shell/SKILL.md)
+and the affected module guides. Use [`boobs-taste`](.agents/skills/boobs-taste/SKILL.md)
+only to explore visual alternatives. Use these project IDs even if global
+editions exist; read the linked files directly if skill loading is unavailable.
+
+After implementing UI changes, [capture and visually inspect fresh native screenshots](.agents/skills/boobs-impeccable/references/native-review.md)
+at normal and narrow widths, including the changed state. Fix defects in scope
+and recapture. Report what you saw or what blocked visual verification.
+
 ## Working a change
 
 Use [change discipline](.agents/skills/boobs-change-discipline/SKILL.md). Read
