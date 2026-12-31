@@ -10,7 +10,10 @@ fn panel(a: App, mut v: ui.View<Msg>, w: f32) {
                 }
                 text(mut v, "label", label)
                 let spec = input_spec(mut v)
-                v.field("value", label, a.value, spec) { move t => .Value(move t) }
+                let field = if a.panel == .Rename && a.rename_target is .Some(target) {
+                    session_control_key("rename-value", target)
+                } else { "value" }
+                v.field(field, label, a.value, spec) { move t => .Value(move t) }
                 if a.panel == .Project {
                     action(mut v, "browse", "Browse…", .Browse)
                     action(mut v, "open", "Open", .Open)
@@ -18,7 +21,7 @@ fn panel(a: App, mut v: ui.View<Msg>, w: f32) {
                 else if a.panel == .New { action(mut v, "create", "Create", .Create) }
                 else if a.rename_target is .Some(target) {
                     if a.rename_invalid { text(mut v, "validation", "Enter a session name.", ERROR, 12.0) }
-                    action(mut v, "rename", "Rename", .Rename(target.clone()))
+                    action(mut v, session_control_key("rename", target), "Rename", .Rename(target.clone()))
                 }
             }
             .Connection => {

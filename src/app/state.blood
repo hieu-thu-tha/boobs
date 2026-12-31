@@ -193,6 +193,16 @@ fn clipboard(host: u64) -> str
     std.text.from_utf8_slice(bytes[0..n]) ?? ""
 }
 
+fn show_panel(mut a: App, panel: Panel) {
+    a.close_after_save = .None
+    a.close_path = ""
+    clear_conflict(mut a)
+    a.panel = panel
+    a.value = if panel == .Project { a.prefs.root.clone() } else { "" }
+    a.rename_target = .None
+    a.rename_invalid = false
+}
+
 fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { ui.WindowHost, ui.desktop.Host }
 {
@@ -216,16 +226,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
             a.window = info
         }
-        .Show(panel) => {
-            if panel == .Rename { return }
-            a.close_after_save = .None
-            a.close_path = ""
-            clear_conflict(mut a)
-            a.panel = panel
-            a.value = if panel == .Project { a.prefs.root.clone() } else { "" }
-            a.rename_target = .None
-            a.rename_invalid = false
-        }
+        .Show(panel) => if panel != .Rename { show_panel(mut a, panel) }
         .NoticeDetails => a.notice_details = !a.notice_details
         .DismissNotice => {
             a.notice = ""
@@ -317,10 +318,9 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             a.archived = false
         }
         .BeginRename(target) => if current_session(a, target) {
-            a.panel = .Rename
+            show_panel(mut a, .Rename)
             a.value = a.agent.sessions[i].title.clone()
             a.rename_target = .Some(move target)
-            a.rename_invalid = false
         }
         .Rename(target) => rename_session(mut a, target)
         .Archive(target) => set_session_archived(mut a, target, true)

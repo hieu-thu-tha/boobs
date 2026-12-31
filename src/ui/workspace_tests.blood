@@ -81,6 +81,71 @@ test "switching sessions cancels an unfinished rename" {
     }
 }
 
+test "opening Rename cancels the deferred close but not the save" {
+    provide { ui.WindowHost, ui.desktop.Host.Live } {
+        let a = layout_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        let path = a.tabs[0].path.clone()
+        let target = SessionTarget { id: a.agent.sessions[0].id.clone(), generation: 0 }
+        update(mut a, .Save, mut cmds)
+        update(mut a, .Close, mut cmds)
+        update(mut a, .BeginRename(move target), mut cmds)
+        let title = a.value.clone()
+        result(mut a, boobs.workspace.Event { generation: a.revision, action: .Save, path: path.clone(), text: "first\n" })
+        update(mut a, .Tick, mut cmds)
+        assert a.panel == .Rename && a.value == title
+        assert a.tabs.len() == 2 && a.tabs[0].path == path && a.saving.is_empty()
+        assert a.notice == "Saved one.blood"
+    }
+}
+
+test "an old Archive activation cannot archive the session created during a redraw" {
+    provide { ui.WindowHost, ui.desktop.Host.Live } {
+        let a = layout_fixture()
+        let scene = ui.Scene.open<Msg>(256, a.window.w, a.window.h)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let agent = ui.key("surface").child("root").child("workspace").child("agent")
+        let alpha = SessionTarget { id: a.agent.sessions[0].id.clone(), generation: 0 }
+        let gamma = SessionTarget { id: opencode.SessionId { value: "gamma" }, generation: 0 }
+        let title = agent.child(session_control_key("title", gamma))
+        let old = agent.child(session_control_key("title", alpha)).child("archive")
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+        assert scene.rect_of(old).is_some()
+        receive_session_for_view(mut a, opencode.Event { generation: 0, kind: .Session, action: .Create,
+            session: gamma.id.clone(), text: "New session" }, 0)
+        scene.invalidate()
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+        let before = a.agent.requests.len()
+        scene.input_with(mut a, .Activate { id: old }, workspace_scene) { mut a, move m, move c =>
+            update(mut a, move m, mut c)
+            move c
+        }
+        assert a.agent.requests.len() == before
+        let current = title.child("archive")
+        assert scene.rect_of(current).is_some()
+        scene.input_with(mut a, .Activate { id: current }, workspace_scene) { mut a, move m, move c =>
+            update(mut a, move m, mut c)
+            move c
+        }
+        assert a.agent.requests.len() == before + 1
+        assert a.agent.requests[before].action == .Archive && a.agent.requests[before].session.value == "gamma"
+
+        receive_session_for_view(mut a, opencode.Event { generation: 0, kind: .Reply, action: .Archive,
+            session: gamma.id.clone() }, 0)
+        scene.invalidate()
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+        for id in [current, title.child("restore")] {
+            scene.input_with(mut a, .Activate { id }, workspace_scene) { mut a, move m, move c =>
+                update(mut a, move m, mut c)
+                move c
+            }
+            assert a.agent.requests.len() == if id == current { before + 1 } else { before + 2 }
+        }
+        assert a.agent.requests[before + 1].action == .Restore && a.agent.requests[before + 1].session == gamma.id
+    }
+}
+
 test "form text survives a failed reply after switch and clears only on exact success" {
     provide { ui.WindowHost, ui.desktop.Host.Live } {
         let a = layout_fixture()
@@ -118,10 +183,15 @@ test "form text survives a failed reply after switch and clears only on exact su
         assert a.agent.requests.len() == 2 && a.agent.requests[1].text == "edited after failure"
         receive_session_for_view(mut a, ack, 0)
         receive_session_for_view(mut a, ack, 0)
-        assert (a.request_views.lookup(key) ?? RequestView {}).status == .Resolved
+        assert (a.request_views.lookup(key) ?? RequestView {}).status == .Resolved(.Form)
         assert (a.request_views.lookup(key) ?? RequestView {}).answer.is_empty()
-        receive_session_for_view(mut a, opencode.Event { kind: .Form, ..ack }, 0)
-        assert visible_request(a, a.agent.sessions[0]).is_none()
+        receive_session_for_view(mut a, opencode.Event { kind: .Form, ..ack.clone() }, 0)
+        assert a.agent.sessions[0].pending.is_empty() && boobs.sync.label(a.agent.sessions[0]) == "Running"
+        assert session_tone(a.agent.sessions[0]) == INFO
+        receive_session_for_view(mut a, opencode.Event { kind: .Permission, request_id: "other", ..ack.clone() }, 0)
+        receive_session_for_view(mut a, opencode.Event { kind: .Form, action: .Forms, ..ack }, 0)
+        assert a.agent.sessions[0].pending.len() == 1 && a.agent.sessions[0].pending[0].request_id == "other"
+        assert boobs.sync.label(a.agent.sessions[0]) == "Needs input" && session_tone(a.agent.sessions[0]) == WARNING
         update(mut a, move submit, mut cmds)
         assert a.agent.requests.len() == 2
     }
@@ -169,7 +239,8 @@ test "the answer field is inert until failure or generation change" {
         let scene = ui.Scene.open<Msg>(256, a.window.w, a.window.h)
         defer scene.close()
         let host = ui.FakeShell {}
-        let actions = ui.key("surface").child("root").child("workspace").child("agent").child("pending-alpha-answer").child("actions")
+        let agent = ui.key("surface").child("root").child("workspace").child("agent")
+        let actions = agent.child("pending-0-5-alpha-form-answer").child("actions")
         let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
         assert scene.rect_of(actions.child("answer")).is_none()
         assert scene.rect_of(actions.child("submitted-answer")).is_some()
@@ -178,8 +249,9 @@ test "the answer field is inert until failure or generation change" {
         assert a.agent.connection.generation == 1
         scene.invalidate()
         let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
-        assert scene.rect_of(actions.child("answer")).is_some()
-        assert scene.rect_of(actions.child("submitted-answer")).is_none()
+        assert scene.rect_of(actions.child("answer")).is_none()
+        let fresh_actions = agent.child("pending-1-5-alpha-form-answer").child("actions")
+        assert scene.rect_of(fresh_actions.child("answer")).is_some()
         assert (a.request_views.lookup(key) ?? RequestView {}).answer == "submitted"
         let fresh = RequestTarget { session: SessionTarget { id: target.session.id.clone(), generation: 1 }, rid: "answer" }
         update(mut a, .Answer { target: move fresh, text: "editable again" }, mut cmds)

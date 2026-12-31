@@ -27,14 +27,14 @@ fn conversation(a: App, mut v: ui.View<Msg>, width: f32) {
         } else {
             let tab = a.agent.sessions[i]
             let target = SessionTarget { id: tab.id.clone(), generation: a.agent.connection.generation }
-            v.row("title", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            v.row(session_control_key("title", target), ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                 let phase = boobs.sync.label(tab)
                 let phase_width = v.measure_text(phase, ui.Font.sized(12.0, 0))
                 let label = short_label(mut v, tab.title, width - phase_width - 131.0)
                 action(mut v, "rename", label, .BeginRename(target.clone()))
                 space(mut v)
                 text(mut v, "phase", phase, session_tone(tab), 12.0)
-                action(mut v, "archive", if tab.archived { "Restore" } else { "Archive" },
+                action(mut v, if tab.archived { "restore" } else { "archive" }, if tab.archived { "Restore" } else { "Archive" },
                     if tab.archived { .Restore(target.clone()) } else { .Archive(target.clone()) }, MUTED)
             }
             v.scroll("messages-${tab.id.value}", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(3.0, 8.0) }) { mut v =>
@@ -48,9 +48,9 @@ fn conversation(a: App, mut v: ui.View<Msg>, width: f32) {
                 }
                 if !tab.sent.is_empty() { text(mut v, "outgoing", tab.sent, TEXT) }
             }
-            if visible_request(a, tab) is .Some(p) { pending(a, target, p, mut v) }
+            if tab.pending.get_view(0) is .Some(p) { pending(a, target, p, mut v) }
             boobs.editor.prompt(a.composer, mut v) { move e => .Compose(move e) }
-            v.row("tools", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            v.row(session_control_key("tools", target), ui.Box { align: .Center, gap: 5.0 }) { mut v =>
                 let model = model_label(a)
                 let label = short_label(mut v, model, width - 164.0)
                 action(mut v, "model", label, .Show(.Models), MUTED)
@@ -72,7 +72,9 @@ fn pending(a: App, session: SessionTarget, p: opencode.Event, mut v: ui.View<Msg
     let draft = a.request_views.lookup(request_key(target)) ?? RequestView {}
     let sending = reply_sending(draft.status, session.generation)
     let st = back(mut v, RAISED)
-    v.col("pending-${session.id.value}-${p.request_id}", ui.Box { style: st, gap: 4.0, pad: ui.Insets.all(9.0) }) { mut v =>
+    let kind = if p.kind == .Permission { "permission" } else { "form" }
+    let key = session_control_key("pending", session)
+    v.col("$key-$kind-${p.request_id}", ui.Box { style: st, gap: 4.0, pad: ui.Insets.all(9.0) }) { mut v =>
         let label = if sending { "Submitting…" } else if draft.status == .Failed { "Could not submit. Try again." }
             else if p.kind == .Permission { "Permission requested" } else { "Input requested" }
         text(mut v, "kind", label, if draft.status == .Failed { ERROR } else { WARNING }, 12.0)
