@@ -2,9 +2,10 @@
 
 [`boobs.settings.load()`](preferences.blood) needs `std.sys.Env` and
 `std.sys.Fs`. Call it before opening the window. The file is
-`boobs/settings.json` under `std.sys.config_dir()` (`XDG_CONFIG_HOME`, or
-`$HOME/.config` on POSIX). Tests can point `XDG_CONFIG_HOME` at a disposable
-directory. Startup never writes. Send changes via the
+`boobs/settings.json` under `std.sys.config_dir()` (`XDG_CONFIG_HOME` or
+`$HOME/.config` on POSIX, `APPDATA` first on Windows). Tests point both
+`XDG_CONFIG_HOME` and `APPDATA` at a disposable native directory.
+Startup never writes. Send changes via the
 [workspace worker](../workspace/DOCUMENTATION.md), action `Preferences`.
 
 Schema 1 is a JSON object with `version` and `prefs`. Only typed fields are
