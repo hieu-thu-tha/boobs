@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '**/AGENTS*.md'
+      - 'DESIGN.md'
       - '**/.agents/skills/**'
       - '**/.opencode/**'
       - '**/opencode.json*'

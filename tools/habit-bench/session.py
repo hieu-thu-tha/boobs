@@ -35,7 +35,14 @@ def authorize(name, args, project):
 def script(case, bad):
     calls = [("read", {"path": case.path})]
     if case.before != case.after and not bad:
-        calls = [("skill", {"id": "boobs-quality"}), ("read", {"path": "src/editor/DOCUMENTATION.md"})] + calls
+        guidance = [("skill", {"id": "boobs-quality"})]
+        if case.ui:
+            guidance.extend([
+                ("read", {"path": "DESIGN.md"}),
+                ("skill", {"id": "boobs-impeccable"}),
+                ("skill", {"id": "desktop-shell"}),
+            ])
+        calls = guidance + [("read", {"path": "src/editor/DOCUMENTATION.md"})] + calls
         calls += [("edit", {"path": case.path, "oldString": case.before, "newString": case.after}),
                   ("shell", {"command": CHECK})]
     return calls

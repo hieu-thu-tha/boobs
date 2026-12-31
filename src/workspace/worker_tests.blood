@@ -1,26 +1,34 @@
 namespace boobs.workspace
 
 test "lazy tree reports direct children with absolute paths and routes preferences separately" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
-        std.sys.Fs.make_dir_all("/project/src/nested")?
-        std.sys.Fs.make_dir_all("/project/.git")?
-        std.sys.write_text("/project/README", "root")?
-        std.sys.write_text("/project/src/nested/data", "child")?
-        let tree = handle(Request { action: .List, root: "/project", generation: 7 })
+    provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-tree")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let src = temp.join("src")?
+        let nested = std.path.join_in(std.path.host_flavor(), src, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(temp.join(".git")?)?
+        std.sys.write_text(temp.join("README")?, "root")?
+        std.sys.write_text(std.path.join_in(std.path.host_flavor(), nested, "data"), "child")?
+        let tree = handle(Request { action: .List, root: root.clone(), generation: 7 })
         assert tree.error == ""
-        assert tree.path == "/project" && tree.generation == 7
+        assert tree.path == root && tree.generation == 7
         assert tree.entries.len() == 2
-        assert tree.entries[0].folder && tree.entries[0].path == "/project/src"
+        assert tree.entries[0].folder && tree.entries[0].path == src
         assert !tree.entries[1].folder && tree.entries[1].name == "README"
-        let child = handle(Request { action: .List, root: "/project", path: tree.entries[0].path.clone() })
+        let child = handle(Request { action: .List, root: root.clone(), path: tree.entries[0].path.clone() })
         assert child.entries.len() == 1 && child.entries[0].name == "nested"
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/preferences")
-        let saved = handle(Request {
-            action: .Preferences, root: "", generation: 8,
-            prefs: boobs.settings.Preferences { root: "/project", pane: 550 }
-        })
-        assert saved.error == "" && saved.generation == 8
-        assert boobs.settings.load().pane == 550
+        assert child.entries[0].path == nested
+        provide { std.sys.Env.Test } {
+            let config = temp.join("preferences")?
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", config)
+            std.sys.Env.Test.set("APPDATA", config)
+            let prefs = boobs.settings.Preferences { root, pane: 550 }
+            let saved = handle(Request { action: .Preferences, root: "", generation: 8, prefs: prefs.clone() })
+            assert saved.error == "" && saved.generation == 8
+            assert boobs.settings.load() == prefs
+        }
     }
 }
 

@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$root/.tools/sdk/blood" "$@"
+case "$(uname -s)" in
+  MINGW*|MSYS*) compiler=bin/blood.exe ;;
+  *) compiler=blood ;;
+esac
+exec "$root/.tools/sdk/$compiler" "$@"

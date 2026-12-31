@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p .tools/sdk .build
+exe=
 case "$(uname -sm)" in
   'Darwin arm64')
     blood=macos-arm64.tar.gz
@@ -15,6 +16,7 @@ case "$(uname -sm)" in
     oc=linux-x64.tar.gz
     oh=da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60 ;;
   MINGW*|MSYS*)
+    exe=.exe
     blood=windows-x86_64.zip
     bh=096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
     oc=windows-x64.zip
@@ -34,7 +36,13 @@ fetch() {
     echo "$digest  $file" | shasum -a 256 -c -
   fi
   case "$file" in
-    *.zip) unzip -oq "$file" -d "$into" ;;
+    *.zip)
+      if [ "$exe" = .exe ] && ! command -v unzip >/dev/null 2>&1; then
+        # Git Bash on the Windows runner lacks unzip. CI already supplies Python.
+        python -I -m zipfile -e "$file" "$into"
+      else
+        unzip -oq "$file" -d "$into"
+      fi ;;
     *) tar -xzf "$file" -C "$into" ;;
   esac
 }
@@ -42,5 +50,5 @@ fetch "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28
 ./blood --version
 if [ "${1:-}" = "--with-opencode" ]; then
   fetch "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-$oc" "2.7.0-$oc" "$oh" .tools
-  .tools/opencode --version
+  ".tools/opencode$exe" --version
 fi

@@ -8,5 +8,7 @@ from clipboard to the action handler, never into a label or the settings file.
 
 Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
 the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).
-The CTO approved Bloodline as the first-run
-theme. The current native build still uses the original palette.
+The [native design guide](../../DESIGN.md) defines Bloodline and the approved
+conversation-centered workspace. The original implementation still puts the
+editor in the center. Keep selection, focus and ownership explicit when
+moving a surface; hiding a pane is not permission to discard its state.
