@@ -10,6 +10,10 @@ to the file and prompt number shown when the action was created.
 Use separate ticketed keys for tab and quit confirmations: an old press
 must not activate a different Discard button after a redraw.
 
+[Shared controls](chrome.blood) implement the Bloodline shell. Measure long
+labels before reserving space for actions. File notices and connection errors
+remain visible together and dismiss independently.
+
 Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
 the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).
 The [native design guide](../../DESIGN.md) defines Bloodline and the approved

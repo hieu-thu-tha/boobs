@@ -1,0 +1,31 @@
+namespace boobs
+
+test "a file notice and a connection error stay independently readable and dismissible" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {}, window: ui.WindowInfo { w: 920.0, h: 620.0 } }
+        a.notice = "Could not reload the file. Edits kept. File is missing or inaccessible."
+        a.agent.error = "OpenCode lost the connection. Pair again to reconnect."
+        let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let status = ui.key("surface").child("root").child("status")
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+        let .Some(file) = scene.rect_of(status.child("notice")) else { assert false; return }
+        let .Some(error) = scene.rect_of(status.child("agent-error")) else { assert false; return }
+        let .Some(gaze) = scene.rect_of(status.child("gaze")) else { assert false; return }
+        assert file.w > 0.0 && error.w > 0.0 && gaze.x + gaze.w <= a.window.w
+        assert file.x + file.w <= error.x && error.x + error.w <= gaze.x
+        for name in ["agent-error", "notice"] {
+            let id = status.child(name)
+            scene.input_with(mut a, .Activate { id }, { a, mut v => draw(.Main, a, mut v) }) {
+                mut a, move msg, move c =>
+                    update(mut a, move msg, mut c)
+                c
+            }
+            assert a.agent.error.is_empty()
+            assert a.notice.is_empty() == (name == "notice")
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+            assert scene.rect_of(id).is_none()
+        }
+    }
+}

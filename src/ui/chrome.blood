@@ -1,0 +1,86 @@
+namespace boobs
+
+const EDITOR: u32 = 0x0a0a0a
+const SIDEBAR: u32 = 0x101010
+const RAISED: u32 = 0x151515
+const DIVIDER: u32 = 0x262626
+const TEXT: u32 = 0xf2f2f2
+const MUTED: u32 = 0xa2a2a2
+const FOCUS: u32 = 0xf4475f
+const ERROR: u32 = 0xfb9890
+const WARNING: u32 = 0xe0ae57
+const SUCCESS: u32 = 0x7ccd8e
+const INFO: u32 = 0x93baed
+
+fn color(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn back(mut v: ui.View<Msg>, hex: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color(hex)), clip_children: true })
+}
+
+fn ink(mut v: ui.View<Msg>, hex: u32, pt: f32 = 13.0, face: u8 = 0) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color(hex)), font: ui.Font.sized(pt, face) })
+}
+
+fn text(mut v: ui.View<Msg>, key: str, label: str, hex: u32 = TEXT, pt: f32 = 13.0) {
+    let st = ink(mut v, hex, pt)
+    v.text(key, label, st)
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = ink(mut v, TEXT, 15.0, ui.FACE_MEDIUM)
+    v.text(key, label, st)
+}
+
+fn space(mut v: ui.View<Msg>) {
+    v.spacer("space", .Fill, .Fixed(1.0))
+}
+
+fn short_label(mut v: ui.View<Msg>, label: str, width: f32, font: ui.Font = ui.Font.sized(13.0, 0)) -> str {
+    if v.measure_text(label, font) <= width { return label.clone() }
+    let room = width - v.measure_text("…", font)
+    let lo: u64 = 0
+    let hi = label.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if v.measure_text(label[0..label.floor_char_boundary(mid)], font) <= room { lo = mid }
+        else { hi = mid }
+    }
+    "${label[0..label.floor_char_boundary(lo)]}…"
+}
+
+@derive(Copy, Eq)
+enum ActionLook { Neutral, Selected, Tab, Send, Disabled }
+
+fn action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, tone: u32 = TEXT,
+    w: ui.Sizing = .Hug, look: ActionLook = .Neutral) {
+    let fill = match look {
+        .Selected => color(0x2d151a)
+        .Tab => color(EDITOR)
+        .Send => color(0xdc1f3a)
+        .Disabled => color(RAISED)
+        .Neutral => ui.Color.clear()
+    }
+    let strong = look == .Send
+    let st = v.style(ui.Style {
+        bg: .Some(fill), color: .Some(color(if strong { 0xffffff } else if look == .Disabled { 0x898989 } else { tone })),
+        hover_bg: .Some(color(if strong { 0xcf1c36 } else { 0x1a1a1a })),
+        pressed_bg: .Some(color(if strong { 0xb71930 } else { DIVIDER })),
+        radius: 5.0, font: ui.Font.sized(13.0, 0), pad: ui.Insets.xy(9.0, 5.0),
+        text_align: .Some(.Left), clip_children: true
+    })
+    if look == .Disabled { v.text_box(key, label, w, .Fixed(28.0), st) }
+    else { v.button_box(key, label, w, .Fixed(28.0), st, move msg) }
+}
+
+fn input_spec(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    ui.FieldSpec { h: .Fixed(32.0), style: v.style(ui.Style {
+        bg: .Some(color(RAISED)), border: .Some(color(0x6e6e6e)), border_w: 1.0,
+        caret_ink: .Some(color(FOCUS)), color: .Some(color(TEXT)), radius: 6.0,
+        font: ui.Font.sized(13.0, 0), pad: ui.Insets.xy(9.0, 5.0)
+    }) }
+}
+
+fn bar(mut v: ui.View<Msg>, h: f32 = 40.0) -> ui.Box {
+    ui.Box { h: .Fixed(h), align: .Center, gap: 5.0, pad: ui.Insets.xy(9.0, 0.0), style: back(mut v, SIDEBAR) }
+}

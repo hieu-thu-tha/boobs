@@ -9,7 +9,7 @@ enum Msg {
     Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
     Search(str), Session(u64), Create, Rename, Archive, Archived, More, Earlier,
     Compose(ui.InputEvent), Send, Stop(opencode.SessionId), Copy(str), Model, Narrow, Wide, Larger, Smaller,
-    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera, Dismiss
+    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera, DismissNotice, DismissAgentError
 }
 
 struct App {
@@ -215,10 +215,9 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             a.value = if panel == .Project { a.prefs.root.clone() }
                 else if panel == .Rename && selected { a.agent.sessions[i].title.clone() }
                 else { "" }
-            a.notice = ""
-            a.agent.error = ""
         }
-        .Dismiss => { a.notice = ""; a.agent.error = "" }
+        .DismissNotice => a.notice = ""
+        .DismissAgentError => a.agent.error = ""
         .Browse => {
             let files = ui.desktop.open_files(ui.desktop.OpenFileOptions {
                 title: .Some("Choose a project"), can_choose_files: false, can_choose_directories: true

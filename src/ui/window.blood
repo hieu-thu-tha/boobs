@@ -1,82 +1,33 @@
 namespace boobs
 
-const BG: u32 = 0x15171a
-const BAR: u32 = 0x1b1d21
-const RAIL: u32 = 0x191b1e
-const RULE: u32 = 0x30343a
-const TEXT: u32 = 0xe5e7eb
-const DIM: u32 = 0xa2aab6
-const MINT: u32 = 0x89e1bc
-const RED: u32 = 0xff998f
-
-fn color(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
-
-fn back(mut v: ui.View<Msg>, hex: u32) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(color(hex)), clip_children: true })
-}
-
-fn ink(mut v: ui.View<Msg>, hex: u32, pt: f32 = 13.0) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(color(hex)), font: ui.Font.sized(pt, 0) })
-}
-
-fn text(mut v: ui.View<Msg>, key: str, label: str, hex: u32 = TEXT, pt: f32 = 13.0) {
-    let st = ink(mut v, hex, pt)
-    v.text(key, label, st)
-}
-
-fn space(mut v: ui.View<Msg>) {
-    v.col("space", ui.Box { h: .Fixed(1.0) }) { mut _v => () }
-}
-
-fn action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, tone: u32 = TEXT, fill: bool = false) {
-    let active = tone == MINT
-    let st = v.style(ui.Style {
-        bg: .Some(if active { color(0x234038) } else { ui.Color.clear() }),
-        color: .Some(color(tone)), hover_bg: .Some(color(if active { 0x2e5449 } else { 0x30343a })),
-        pressed_bg: .Some(color(0x48515b)), radius: 5.0, font: ui.Font.sized(13.0, 0),
-        pad: ui.Insets.xy(9.0, 5.0), text_align: .Some(.Left), clip_children: true
-    })
-    v.button_box(key, label, if fill { .Fill } else { .Hug }, .Fixed(28.0), st, move msg)
-}
-
-fn input_spec(mut v: ui.View<Msg>, h: f32 = 32.0) -> ui.FieldSpec {
-    ui.FieldSpec { h: .Fixed(h), style: v.style(ui.Style {
-        bg: .Some(color(0x111315)), border: .Some(color(0x373c43)), border_w: 1.0,
-        color: .Some(color(TEXT)), radius: 6.0, font: ui.Font.sized(14.0, 0), pad: ui.Insets.xy(9.0, 6.0)
-    }) }
-}
-
-fn bar(mut v: ui.View<Msg>, h: f32 = 40.0) -> ui.Box {
-    ui.Box { h: .Fixed(h), align: .Center, gap: 5.0, pad: ui.Insets.xy(9.0, 0.0), style: back(mut v, BAR) }
-}
-
 fn rail(a: App, mut v: ui.View<Msg>) {
-    let st = back(mut v, RAIL)
+    let st = back(mut v, SIDEBAR)
     v.col("rail", ui.Box { w: .Fixed(222.0), h: .Fill, style: st, pad: ui.Insets.all(9.0), gap: 7.0 }) { mut v =>
         v.row("heading", ui.Box { align: .Center }) { mut v =>
-            text(mut v, "name", "Files", DIM)
+            text(mut v, "name", "Files", MUTED)
             space(mut v)
-            action(mut v, "refresh", "Refresh", .Refresh, DIM)
+            action(mut v, "refresh", "Refresh", .Refresh, MUTED)
         }
         v.scroll("files", ui.Box { h: .Fill }) { mut v =>
             if a.directory != a.prefs.root {
-                action(mut v, "parent", "‹  Parent folder", .Folder(std.path.parent(a.directory) ?? a.prefs.root.clone()), DIM, true)
+                action(mut v, "parent", "‹  Parent folder", .Folder(std.path.parent(a.directory) ?? a.prefs.root.clone()), MUTED, .Fill)
             }
-            if a.prefs.root.is_empty() { action(mut v, "choose", "Open project…", .Show(.Project), MINT, true) }
+            if a.prefs.root.is_empty() { action(mut v, "choose", "Open project…", .Show(.Project), TEXT, .Fill) }
             for i in 0..a.files.len() {
                 let item = a.files[i]
                 if item.folder {
-                    action(mut v, "$i", "›   ${item.name}", .Folder(item.path.clone()), TEXT, true)
+                    action(mut v, item.path, "›   ${item.name}", .Folder(item.path.clone()), TEXT, .Fill)
                 } else {
                     let selected = a.tab < a.tabs.len() && a.tabs[a.tab].path == item.path
-                    action(mut v, "$i", "    ${item.name}", .File(item.path.clone()), if selected { MINT } else { DIM }, true)
+                    action(mut v, item.path, "    ${item.name}", .File(item.path.clone()), TEXT, .Fill,
+                        if selected { .Selected } else { .Neutral })
                 }
             }
         }
         v.row("sessions", ui.Box { align: .Center }) { mut v =>
-            text(mut v, "name", "Sessions", DIM)
+            text(mut v, "name", "Sessions", MUTED)
             space(mut v)
-            action(mut v, "new", "+ New", .Show(.New), MINT)
+            action(mut v, "new", "+ New", .Show(.New))
         }
         let spec = input_spec(mut v)
         v.field("search", "Search sessions", a.search, spec) { move s => .Search(move s) }
@@ -85,42 +36,42 @@ fn rail(a: App, mut v: ui.View<Msg>) {
                 let t = a.agent.sessions[i]
                 if t.archived != a.archived || !std.text.ascii_lower_str(t.title).contains(std.text.ascii_lower_str(a.search)) { continue }
                 let picked = i == a.agent.selected
-                v.col_ix(i, ui.Box { gap: 1.0 }) { mut v =>
-                    action(mut v, "pick", t.title, .Session(i), if picked { MINT } else { TEXT }, true)
-                    text(mut v, "state", "   ${boobs.sync.label(t)}", if boobs.sync.busy(t) { MINT } else { DIM }, 11.0)
+                v.col(t.id.value, ui.Box { gap: 1.0 }) { mut v =>
+                    action(mut v, "pick", t.title, .Session(i), TEXT, .Fill, if picked { .Selected } else { .Neutral })
+                    text(mut v, "state", "   ${boobs.sync.label(t)}", session_tone(t), 12.0)
                 }
             }
             if !a.agent.cursor.is_empty() { action(mut v, "next", "More sessions", .More) }
         }
-        action(mut v, "archive", if a.archived { "Show active sessions" } else { "Show archived" }, .Archived, DIM)
+        action(mut v, "archive", if a.archived { "Show active sessions" } else { "Show archived" }, .Archived, MUTED)
     }
 }
 
 fn changes(a: App, mut v: ui.View<Msg>) {
     v.scroll("changes", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 3.0 }) { mut v =>
-        text(mut v, "heading", "Working tree", DIM)
-        for i in 0..a.git.len() { text(mut v, "status$i", a.git[i], MINT) }
-        if a.git.is_empty() && a.patch.is_empty() { text(mut v, "empty", "No local changes", DIM) }
+        text(mut v, "heading", "Working tree", MUTED)
+        for i in 0..a.git.len() { text(mut v, "status$i", a.git[i]) }
+        if a.git.is_empty() && a.patch.is_empty() { text(mut v, "empty", "No local changes", MUTED) }
         for i in 0..a.patch.len() {
             let line = a.patch[i]
-            let tone = if line.starts_with("+") { MINT } else if line.starts_with("-") { RED }
-                else if line.starts_with("@@") { 0x93bfff } else { TEXT }
+            let tone = if line.starts_with("+") { SUCCESS } else if line.starts_with("-") { ERROR }
+                else if line.starts_with("@@") { INFO } else { TEXT }
             text(mut v, "line$i", line, tone)
         }
     }
 }
 
 fn center(a: App, mut v: ui.View<Msg>) {
-    let st = back(mut v, BG)
+    let st = back(mut v, EDITOR)
     v.col("center", ui.Box { h: .Fill, style: st }) { mut v =>
         let top = bar(mut v)
         v.row("tabs", top) { mut v =>
-            action(mut v, "diff", "Changes  ${a.git.len()}", .ToggleDiff, if a.diff { MINT } else { DIM })
+            action(mut v, "diff", "Changes  ${a.git.len()}", .ToggleDiff, if a.diff { TEXT } else { MUTED })
             for i in 0..a.tabs.len() {
                 let mark = if boobs.editor.dirty(a.tabs[i]) { "  •" } else { "" }
                 let path = a.tabs[i].path
                 action(mut v, "tab-$path", "${filename(path)}$mark", .Tab(path.clone()),
-                    if a.tab == i && !a.diff { MINT } else { TEXT })
+                    if a.tab == i && !a.diff { FOCUS } else { TEXT })
             }
             space(mut v)
             if !a.tabs.is_empty() && !a.diff {
@@ -133,15 +84,14 @@ fn center(a: App, mut v: ui.View<Msg>) {
             boobs.editor.draw(a.tabs[a.tab], mut v, a.prefs.font.to_f32()) { move e => .Edit(move e) }
         } else {
             v.col("start", ui.Box { align: .Center, justify: .Center, h: .Fill, gap: 15.0 }) { mut v =>
-                text(mut v, "logo", "B : : B", MINT, 29.0)
                 if a.prefs.root.is_empty() {
                     text(mut v, "title", "Open a project", TEXT, 21.0)
-                    action(mut v, "browse", "Choose folder…", .Browse, MINT)
-                    action(mut v, "path", "Enter a path", .Show(.Project), DIM)
+                    action(mut v, "browse", "Choose folder…", .Browse)
+                    action(mut v, "path", "Enter a path", .Show(.Project), MUTED)
                 } else {
                     text(mut v, "title", filename(a.prefs.root), TEXT, 21.0)
-                    text(mut v, "hint", "Select a file to start editing.", DIM)
-                    action(mut v, "changes", "Review changes", .ToggleDiff, MINT)
+                    text(mut v, "hint", "Select a file to start editing.", MUTED)
+                    action(mut v, "changes", "Review changes", .ToggleDiff)
                 }
             }
         }
@@ -149,77 +99,85 @@ fn center(a: App, mut v: ui.View<Msg>) {
 }
 
 fn pane(a: App) -> f32 {
-    std.num.min(a.prefs.pane.to_f32(), std.num.max(290.0, a.window.w * 0.49))
+    std.f32.clamp(a.prefs.pane.to_f32(), 336.0, std.num.max(336.0, a.window.w * 0.49))
 }
 
-fn conversation(a: App, mut v: ui.View<Msg>) {
-    let st = back(mut v, BAR)
-    v.col("agent", ui.Box { w: .Fixed(pane(a)), h: .Fill, style: st, pad: ui.Insets.all(12.0), gap: 9.0 }) { mut v =>
-        v.row("heading", ui.Box { align: .Center }) { mut v =>
-            text(mut v, "brand", "OpenCode", TEXT, 15.0)
-            space(mut v)
-            action(mut v, "smaller", "−", .Narrow, DIM)
-            action(mut v, "larger", "+", .Wide, DIM)
-            action(mut v, "connect", a.agent.status, .Show(.Connection), if a.agent.online { MINT } else { DIM })
-        }
+fn session_tone(s: boobs.sync.Session) -> u32 {
+    if !s.pending.is_empty() { return WARNING }
+    match s.phase {
+        .Failed => ERROR
+        .Completed => SUCCESS
+        .Queued | .Running | .Stopping => INFO
+        _ => MUTED
+    }
+}
+
+fn conversation(a: App, mut v: ui.View<Msg>, width: f32) {
+    let st = back(mut v, SIDEBAR)
+    v.col("agent", ui.Box { w: .Fixed(width), h: .Fill, style: st, pad: ui.Insets.all(12.0), gap: 9.0 }) { mut v =>
         let i = a.agent.selected
         if i >= a.agent.sessions.len() {
+            heading(mut v, "heading", "OpenCode")
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
                 if !a.agent.online {
                     text(mut v, "hint", "Connect your OpenCode service", TEXT, 16.0)
-                    action(mut v, "pair", "Connect…", .Show(.Connection), MINT)
+                    action(mut v, "pair", "Connect…", .Show(.Connection))
                 } else {
-                    action(mut v, "create", "New session", .Show(.New), MINT)
+                    action(mut v, "create", "New session", .Show(.New))
                 }
             }
         } else {
             let tab = a.agent.sessions[i]
-            v.row("title", ui.Box { align: .Center }) { mut v =>
-                action(mut v, "rename", tab.title, .Show(.Rename))
+            v.row("title", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                let phase = boobs.sync.label(tab)
+                let phase_width = v.measure_text(phase, ui.Font.sized(12.0, 0))
+                let label = short_label(mut v, tab.title, width - phase_width - 131.0)
+                action(mut v, "rename", label, .Show(.Rename))
                 space(mut v)
-                text(mut v, "phase", boobs.sync.label(tab), DIM)
-                action(mut v, "archive", if tab.archived { "Restore" } else { "Archive" }, .Archive, DIM)
+                text(mut v, "phase", phase, session_tone(tab), 12.0)
+                action(mut v, "archive", if tab.archived { "Restore" } else { "Archive" }, .Archive, MUTED)
             }
             v.scroll("messages-${tab.id.value}", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(3.0, 8.0) }) { mut v =>
                 if !tab.cursor.is_empty() { action(mut v, "previous", "Load earlier messages", .Earlier) }
-                if tab.messages.is_empty() { text(mut v, "empty", "Send a task to start this session.", DIM) }
+                if tab.messages.is_empty() { text(mut v, "empty", "Send a task to start this session.", MUTED) }
                 for j in 0..tab.messages.len() {
                     let item = tab.messages[j]
                     v.col_ix(j, ui.Box { gap: 6.0 }) { mut v =>
-                        text(mut v, "role", item.role, if item.role == "user" { MINT } else { DIM }, 12.0)
-                        boobs.transcript.draw(item.body, mut v, pane(a) - 36.0) { move t => .Copy(move t) }
+                        text(mut v, "role", if item.role == "user" { "You" } else { item.role.clone() }, MUTED, 12.0)
+                        boobs.transcript.draw(item.body, mut v, width - 32.0) { move t => .Copy(move t) }
                     }
                 }
-                if !tab.sent.is_empty() { text(mut v, "outgoing", tab.sent, MINT) }
+                if !tab.sent.is_empty() { text(mut v, "outgoing", tab.sent, TEXT) }
             }
             if !tab.pending.is_empty() {
                 let p = tab.pending[0]
                 text(mut v, "request", p.text)
                 if p.kind == .Permission {
                     v.row("permission", ui.Box { gap: 8.0 }) { mut v =>
-                        action(mut v, "allow", "Allow once", .Reply { action: .Allow, rid: p.request_id.clone() }, MINT)
-                        action(mut v, "reject", "Reject", .Reply { action: .Reject, rid: p.request_id.clone() }, RED)
+                        action(mut v, "allow", "Allow once", .Reply { action: .Allow, rid: p.request_id.clone() })
+                        action(mut v, "reject", "Reject", .Reply { action: .Reject, rid: p.request_id.clone() }, ERROR)
                     }
                 } else {
                     let form = input_spec(mut v)
                     v.field("answer", "Answer", a.value, form) { move t => .Value(move t) }
-                    action(mut v, "reply", "Submit answer", .Reply { action: .Answer, rid: p.request_id.clone() }, MINT)
+                    action(mut v, "reply", "Submit answer", .Reply { action: .Answer, rid: p.request_id.clone() })
                 }
             }
             boobs.editor.prompt(a.composer, mut v) { move e => .Compose(move e) }
             v.row("tools", ui.Box { align: .Center }) { mut v =>
                 let model = if !a.agent.model.is_empty() { a.agent.model.clone() }
                     else if !tab.model.is_empty() { tab.model.clone() } else { "Server default" }
-                action(mut v, "model", model, .Model, DIM)
+                let label = short_label(mut v, model, width - 164.0)
+                action(mut v, "model", label, .Model, MUTED)
                 space(mut v)
-                if boobs.sync.busy(tab) { action(mut v, "stop", "Stop", .Stop(tab.id.clone()), RED) }
-                action(mut v, "send", "Send", .Send, MINT)
+                if boobs.sync.busy(tab) { action(mut v, "stop", "■ Stop", .Stop(tab.id.clone()), ERROR) }
+                action(mut v, "send", "Send", .Send, TEXT, .Hug, .Send)
             }
         }
     }
 }
 
-fn panel(a: App, mut v: ui.View<Msg>) {
+fn panel(a: App, mut v: ui.View<Msg>, w: f32) {
     let row = bar(mut v, 48.0)
     v.row("panel", row) { mut v =>
         match a.panel {
@@ -232,52 +190,63 @@ fn panel(a: App, mut v: ui.View<Msg>) {
                 v.field("value", label, a.value, spec) { move t => .Value(move t) }
                 if a.panel == .Project {
                     action(mut v, "browse", "Browse…", .Browse)
-                    action(mut v, "open", "Open", .Open, MINT)
-                } else if a.panel == .Find { action(mut v, "find", "Next", .Find, MINT) }
-                else if a.panel == .New { action(mut v, "create", "Create", .Create, MINT) }
-                else { action(mut v, "rename", "Rename", .Rename, MINT) }
+                    action(mut v, "open", "Open", .Open)
+                } else if a.panel == .Find { action(mut v, "find", "Next", .Find) }
+                else if a.panel == .New { action(mut v, "create", "Create", .Create) }
+                else { action(mut v, "rename", "Rename", .Rename) }
             }
             .Connection => {
-                text(mut v, "how", "Run opencode pair and copy the link.", DIM)
-                action(mut v, "pair", "Paste link & connect", .Pair, MINT)
-                text(mut v, "alt", "or", DIM)
+                text(mut v, "how", "Run opencode pair and copy the link.", MUTED)
+                action(mut v, "pair", "Paste link & connect", .Pair)
+                text(mut v, "alt", "or", MUTED)
                 let spec = input_spec(mut v)
                 v.field("url", "http://127.0.0.1:port", a.url, spec) { move t => .Url(move t) }
                 action(mut v, "password", "Paste password & connect", .Password)
             }
             .Gaze => {
-                action(mut v, "off", "Public", .Gaze(.Off), MINT)
+                action(mut v, "off", "Public", .Gaze(.Off))
                 action(mut v, "replay", "Replay", .Gaze(.Replay))
                 action(mut v, "device", "Device ${a.prefs.device}", .Camera)
                 action(mut v, "start", "Start camera", .Gaze(.Start))
                 action(mut v, "calibrate", "Calibrate", .Gaze(.Calibrate))
                 if a.step < 9 { action(mut v, "next", "Record target", .Gaze(.Target)) }
                 else { action(mut v, "finish", "Finish", .Gaze(.Finish)) }
-                text(mut v, "state", "${a.gaze.status}   ${a.gaze.zone}", MINT)
+                text(mut v, "state", "${a.gaze.status}   ${a.gaze.zone}", if a.gaze.live { WARNING } else { MUTED })
                 space(mut v)
             }
             .Close => {
                 let prompt = a.close_prompt
-                text(mut v, "warning", "Discard unsaved edits to ${filename(a.close_path)}?", RED)
-                action(mut v, "discard-$prompt", "Discard", .DiscardTab { path: a.close_path.clone(), prompt }, RED)
+                let name = short_label(mut v, filename(a.close_path), w - 340.0)
+                text(mut v, "warning", "Discard unsaved edits to $name?", ERROR)
+                action(mut v, "discard-$prompt", "Discard", .DiscardTab { path: a.close_path.clone(), prompt }, ERROR)
                 space(mut v)
             }
             .Quit => {
-                text(mut v, "warning", "Discard unsaved edits?", RED)
-                action(mut v, "quit-${a.close_prompt}", "Discard", .Exit(a.close_prompt), RED)
+                text(mut v, "warning", "Discard unsaved edits?", ERROR)
+                action(mut v, "quit-${a.close_prompt}", "Discard", .Exit(a.close_prompt), ERROR)
                 space(mut v)
             }
             .Conflict => {
                 let prompt = a.conflict_prompt
-                text(mut v, "warning", "${filename(a.conflict_path)} changed on disk.", RED)
-                action(mut v, "keep-$prompt", "Overwrite disk", .Overwrite { path: a.conflict_path.clone(), prompt }, RED)
+                let label = short_label(mut v, "${filename(a.conflict_path)} changed on disk.", w - 365.0)
+                text(mut v, "warning", label, ERROR)
+                action(mut v, "keep-$prompt", "Overwrite disk", .Overwrite { path: a.conflict_path.clone(), prompt }, ERROR)
                 action(mut v, "reload-$prompt", "Discard edits & reload", .Reload { path: a.conflict_path.clone(), prompt })
                 space(mut v)
             }
             .None => ()
         }
         let cancel = if a.panel is .Close | .Quit | .Conflict { "Cancel" } else { "Close" }
-        action(mut v, "cancel", cancel, .Show(.None), DIM)
+        action(mut v, "cancel", cancel, .Show(.None), MUTED)
+    }
+    if a.panel == .Project && !a.prefs.recent.is_empty() {
+        let recent = bar(mut v)
+        v.row("recent", recent) { mut v =>
+            text(mut v, "label", "Recent", MUTED)
+            for path in a.prefs.recent {
+                action(mut v, path, filename(path), .Project(path.clone()))
+            }
+        }
     }
 }
 
@@ -286,62 +255,33 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
     let w = std.num.min(a.window.w, v.width())
     let h = std.num.min(a.window.h, v.height())
     v.stack("surface", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-        workspace_view(a, mut v)
-        if a.gaze.valid || a.gaze.target > 0 {
-            let target = a.gaze.target
-            let x = if target > 0 { 0.1 + ((target - 1) % 3).to_f32() * 0.4 } else { a.gaze.x.to_f32() }
-            let y = if target > 0 { 0.1 + ((target - 1) / 3).to_f32() * 0.4 } else { a.gaze.y.to_f32() }
-            let size: f32 = if target > 0 { 22.0 } else { 12.0 }
-            let pad = ui.Insets { left: std.num.max(0.0, x * a.window.w - size / 2.0),
-                top: std.num.max(0.0, y * a.window.h - size / 2.0), specified: true }
-            v.col("diagnostics", ui.Box { pad, h: .Fill }) { mut v =>
-                let mark = v.style(ui.Style { radius: size / 2.0, bg: .Some(color(MINT)),
-                    border_w: 2.0, border: .Some(color(BG)) })
-                v.rect("point", ui.Box { w: .Fixed(size), h: .Fixed(size), style: mark })
+        let bg = back(mut v, DIVIDER)
+        v.col("root", ui.Box { w: .Fixed(w), h: .Fixed(h), style: bg, gap: 1.0 }) { mut v =>
+            let top = bar(mut v, 44.0)
+            v.row("toolbar", top) { mut v =>
+                let brand = v.style(ui.Style { bg: .Some(color(0xdc1f3a)), radius: 2.0 })
+                v.rect("mark", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: brand })
+                heading(mut v, "brand", "BOOBS")
+                action(mut v, "rail", "Sessions", .Rail, TEXT, .Hug, if a.prefs.rail { .Selected } else { .Neutral })
+                action(mut v, "folder", "Project", .Show(.Project))
+                action(mut v, "session", "+ Session", .Show(.New))
+                space(mut v)
+                action(mut v, "find", "Find", .Show(.Find), MUTED)
+                action(mut v, "small", "A−", .Smaller, MUTED)
+                action(mut v, "big", "A+", .Larger, MUTED)
+                action(mut v, "narrow", "−", .Narrow, MUTED)
+                action(mut v, "widen", "+", .Wide, MUTED)
+                action(mut v, "connect", a.agent.status, .Show(.Connection), if a.agent.online { SUCCESS } else { MUTED })
             }
-        }
-    }
-}
-
-fn workspace_view(a: App, mut v: ui.View<Msg>) {
-    let bg = back(mut v, RULE)
-    let w = std.num.min(a.window.w, v.width())
-    let h = std.num.min(a.window.h, v.height())
-    v.col("root", ui.Box { w: .Fixed(w), h: .Fixed(h), style: bg, gap: 1.0 }) { mut v =>
-        let top = bar(mut v, 44.0)
-        v.row("toolbar", top) { mut v =>
-            action(mut v, "rail", "BOOBS", .Rail, MINT)
-            action(mut v, "folder", if a.prefs.root.is_empty() { "Open project…" } else { filename(a.prefs.root) }, .Show(.Project))
-            space(mut v)
-            action(mut v, "find", "Find", .Show(.Find), DIM)
-            action(mut v, "small", "A−", .Smaller, DIM)
-            action(mut v, "big", "A+", .Larger, DIM)
-            action(mut v, "session", "+ Session", .Show(.New))
-        }
-        if a.panel != .None { panel(a, mut v) }
-        if a.panel == .Project && !a.prefs.recent.is_empty() {
-            let recent = bar(mut v)
-            v.row("recent", recent) { mut v =>
-                text(mut v, "label", "Recent", DIM)
-                for i in 0..a.prefs.recent.len() {
-                    action(mut v, "path$i", filename(a.prefs.recent[i]), .Project(a.prefs.recent[i].clone()))
-                }
+            if a.panel != .None { panel(a, mut v, w) }
+            v.row("workspace", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                if a.prefs.rail && a.window.w >= 890.0 { rail(a, mut v) }
+                center(a, mut v)
+                conversation(a, mut v, pane(a))
             }
+            status(a, mut v, w)
         }
-        v.row("workspace", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            if a.prefs.rail && a.window.w >= 890.0 { rail(a, mut v) }
-            center(a, mut v)
-            conversation(a, mut v)
-        }
-        let status = bar(mut v, 30.0)
-        v.row("status", status) { mut v =>
-            text(mut v, "branch", a.branch, DIM, 12.0)
-            if !a.agent.error.is_empty() { action(mut v, "error", a.agent.error, .Dismiss, RED) }
-            else if !a.notice.is_empty() { action(mut v, "notice", a.notice, .Dismiss, TEXT) }
-            space(mut v)
-            text(mut v, "format", "UTF-8", DIM, 12.0)
-            action(mut v, "gaze", a.gaze.status, .Show(.Gaze), if a.gaze.live { MINT } else { DIM })
-        }
+        if a.gaze.valid || a.gaze.target > 0 { gaze_point(a, mut v) }
     }
     v.key(.Escape, ui.Mods {}, .Show(.None))
     for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
@@ -350,5 +290,40 @@ fn workspace_view(a: App, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'n' }, mods, .Show(.New))
         v.key(.Char { ch: 'f' }, mods, .Show(.Find))
         v.key(.Char { ch: 'b' }, mods, .Rail)
+    }
+}
+
+fn status(a: App, mut v: ui.View<Msg>, w: f32) {
+    let row = bar(mut v, 30.0)
+    v.row("status", row) { mut v =>
+        let branch = short_label(mut v, a.branch, 124.0, ui.Font.sized(12.0, 0))
+        text(mut v, "branch", branch, MUTED, 12.0)
+        let both = !a.agent.error.is_empty() && !a.notice.is_empty()
+        let max_label = (w - 340.0) / (if both { 2.0 } else { 1.0 })
+        if !a.notice.is_empty() {
+            let label = short_label(mut v, a.notice, max_label)
+            action(mut v, "notice", label, .DismissNotice)
+        }
+        if !a.agent.error.is_empty() {
+            let label = short_label(mut v, a.agent.error, max_label)
+            action(mut v, "agent-error", label, .DismissAgentError, ERROR)
+        }
+        space(mut v)
+        text(mut v, "format", "UTF-8", MUTED, 12.0)
+        action(mut v, "gaze", a.gaze.status, .Show(.Gaze), if a.gaze.live { WARNING } else { MUTED })
+    }
+}
+
+fn gaze_point(a: App, mut v: ui.View<Msg>) {
+    let target = a.gaze.target
+    let x = if target > 0 { 0.1 + ((target - 1) % 3).to_f32() * 0.4 } else { a.gaze.x.to_f32() }
+    let y = if target > 0 { 0.1 + ((target - 1) / 3).to_f32() * 0.4 } else { a.gaze.y.to_f32() }
+    let size: f32 = if target > 0 { 22.0 } else { 12.0 }
+    let pad = ui.Insets { left: std.num.max(0.0, x * a.window.w - size / 2.0),
+        top: std.num.max(0.0, y * a.window.h - size / 2.0), specified: true }
+    v.col("diagnostics", ui.Box { pad, h: .Fill }) { mut v =>
+        let mark = v.style(ui.Style { radius: size / 2.0, bg: .Some(color(WARNING)),
+            border_w: 2.0, border: .Some(color(EDITOR)) })
+        v.rect("point", ui.Box { w: .Fixed(size), h: .Fixed(size), style: mark })
     }
 }
