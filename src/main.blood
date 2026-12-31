@@ -79,7 +79,11 @@ pub fn run(entry: Entry) -> u8
                 }
 
                 let changed = drain_events(mut app, events, files, points) { runner.now_ns() }
-                if entry == .Verification && check_frame(mut app, mut probe) { break }
+                if entry == .Verification {
+                    let before = app.window
+                    if check_frame(mut app, mut probe) { break }
+                    if app.window.w != before.w || app.window.h != before.h { runner.invalidate_all() }
+                }
                 if entry == .Measurement && measure_frame(app.ticks, mut probe) { break }
 
                 dispatch_session_effects(mut app, subscriptions)

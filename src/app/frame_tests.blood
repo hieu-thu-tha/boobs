@@ -11,6 +11,28 @@ test "measurement marks the first turn and stops at tick 100" {
     }
 }
 
+test "verification waits for a new frame if a late resize restores the previous bounds" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory } {
+        let app = App { prefs: boobs.settings.Preferences {}, ticks: 12 }
+        let probe = NativeCheck { step: 4 }
+        let cmds = ui.Cmds.new<Msg>()
+        let sizes: Vec<(u64, f32, f32)> = [(4, 1160.0, 740.0), (6, 1270.0, 800.0)]
+        for (stage, w, h) in sizes {
+            probe.step = stage
+            app.ticks = probe.at + 12
+            let previous = app.window
+            assert !check_frame(mut app, mut probe)
+            assert app.window.w == w && app.window.h == h && probe.step == stage
+            assert probe.at == app.ticks
+            app.ticks += 1
+            assert !check_frame(mut app, mut probe) && probe.step == stage
+            update(mut app, .Resize(previous), mut cmds)
+            assert !check_frame(mut app, mut probe)
+            assert app.window.w == w && app.window.h == h && probe.at == app.ticks
+        }
+    }
+}
+
 test "busy Public frame leaves room for file results, gaze and chat" {
     let app = App { prefs: boobs.settings.Preferences {} }
     let events = std.sync.Channel.new<opencode.Event>(129)

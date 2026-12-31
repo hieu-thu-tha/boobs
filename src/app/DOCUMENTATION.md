@@ -48,6 +48,10 @@ input and 4 for an unfinished probe. Otherwise a failed write during
 shutdown returns 5, an unopened window returns 2, and a completed run
 returns 0.
 
+During verification, a delayed resize notification can restore stale bounds.
+Redraw at the requested size and restart the settling interval before taking
+either screenshot. A failed capture also leaves the probe unfinished.
+
 Test with unsaved edits and an external file update, switch workspaces while
 results are pending, and close during a request. See [view rules](../ui/DOCUMENTATION.md).
 

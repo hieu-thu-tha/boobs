@@ -9,7 +9,8 @@ enum Msg {
     Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
     Search(str), Session(u64), Create, Rename, Archive, Archived, More, Earlier,
     Compose(ui.InputEvent), Send, Stop(opencode.SessionId), Copy(str), Model, Narrow, Wide, Larger, Smaller,
-    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera, Dismiss
+    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera,
+    NoticeDetails, DismissNotice, DismissAgentError
 }
 
 struct App {
@@ -23,6 +24,7 @@ struct App {
     search: str = ""
     archived: bool = false
     notice: str = ""
+    notice_details: bool = false
     window: ui.WindowInfo = ui.WindowInfo { w: 1270.0, h: 800.0 }
     host: u64 = 0
     ticks: u64 = 0
@@ -103,6 +105,7 @@ fn open_project(mut a: App, path: str) {
     a.close_after_save = .None
     a.close_path = ""
     a.notice = ""
+    a.notice_details = false
     a.search = ""
     a.archived = false
     boobs.sync.project(mut a.agent, root)
@@ -215,10 +218,16 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             a.value = if panel == .Project { a.prefs.root.clone() }
                 else if panel == .Rename && selected { a.agent.sessions[i].title.clone() }
                 else { "" }
-            a.notice = ""
-            a.agent.error = ""
         }
-        .Dismiss => { a.notice = ""; a.agent.error = "" }
+        .NoticeDetails => a.notice_details = !a.notice_details
+        .DismissNotice => {
+            a.notice = ""
+            a.notice_details = false
+        }
+        .DismissAgentError => {
+            a.agent.error = ""
+            a.notice_details = false
+        }
         .Browse => {
             let files = ui.desktop.open_files(ui.desktop.OpenFileOptions {
                 title: .Some("Choose a project"), can_choose_files: false, can_choose_directories: true

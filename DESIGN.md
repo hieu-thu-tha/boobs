@@ -63,10 +63,10 @@ components:
 ## Overview
 
 **Bloodline is the approved default direction.** The tokens above are the design
-reference for future work, not a theme loader or a description of every shipped
-pixel. The current [native window](src/ui/window.blood) uses a charcoal canvas
-(`#15171A`) and a shared mint accent (`#89E1BC`). Preserve existing surfaces
-outside the requested change. Don't infer a palette migration from a bug fix.
+reference for the [native shell](src/ui/chrome.blood). The editor and
+Markdown content still use their original charcoal and mint palette.
+Preserve existing surfaces outside the requested change. Don't infer a
+palette migration from a bug fix.
 
 The work should dominate the window. A developer editing a file while two
 sessions run should be able to spot the dirty tab, identify the selected
