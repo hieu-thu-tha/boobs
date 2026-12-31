@@ -1,5 +1,66 @@
 namespace boobs
 
+test "the project name and selected rows stay visible at minimum width" {
+    let a = App { prefs: boobs.settings.Preferences { root: "/fixture/renderer-synchronization" },
+        window: ui.WindowInfo { w: 920.0, h: 620.0 } }
+    a.files = [boobs.workspace.Entry { name: "render", path: "render", folder: false }]
+    a.tabs = [boobs.editor.open_file("render", "")]
+    a.agent.sessions = [boobs.sync.Session { id: opencode.SessionId { value: "alpha" }, title: "Alpha" }]
+    let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+    defer scene.close()
+    let host = ui.FakeShell {}
+    let root = ui.key("surface").child("root")
+    let toolbar = root.child("toolbar")
+    let rail = root.child("workspace").child("rail")
+    let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+    let .Some(folder) = scene.rect_of(toolbar.child("folder")) else { assert false; return }
+    assert folder.w > 120.0
+    for row in [rail.child("files").child("render"), rail.child("sessions-list").child("alpha").child("title")] {
+        let .Some(marker) = scene.rect_of(row.child("selected")) else { assert false; return }
+        let .Some(pick) = scene.rect_of(row.child("pick")) else { assert false; return }
+        assert marker.w == 2.0 && marker.h >= pick.h && marker.x + marker.w <= pick.x
+    }
+    a.prefs.root = "/fixture/a-long-project-name-that-cannot-be-allowed-to-push-the-connection-action-offscreen"
+    scene.invalidate()
+    let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+    let .Some(project) = scene.rect_of(toolbar.child("folder")) else { assert false; return }
+    let .Some(connect) = scene.rect_of(toolbar.child("connect")) else { assert false; return }
+    assert project.w <= 260.0 && connect.w > 0.0 && connect.x + connect.w <= a.window.w
+}
+
+test "recovery text uses available width and overflow opens without clearing either notice" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {}, window: ui.WindowInfo { w: 920.0, h: 620.0 }, branch: "main" }
+        let failure = "Could not reload renderer-synchronization.blood. Edits kept. File is missing or inaccessible."
+        a.notice = failure.clone()
+        let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let root = ui.key("surface").child("root")
+        let bar = root.child("status")
+        let id = bar.child("details")
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+        let .Some(full) = scene.rect_of(bar.child("notice")) else { assert false; return }
+        assert full.w > 650.0 && scene.rect_of(id).is_none()
+        a.agent.error = "The connection failed. Reconnect after checking the server address."
+        scene.invalidate()
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+        assert scene.rect_of(id).is_some()
+        for expand in [true, false] {
+            scene.input_with(mut a, .Activate { id }, { a, mut v => draw(.Main, a, mut v) }) {
+                mut a, move msg, move c =>
+                    update(mut a, move msg, mut c)
+                c
+            }
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+            let details = root.child("notice-details")
+            assert scene.rect_of(details.child("notice")).is_some() == expand
+            assert scene.rect_of(details.child("agent-error")).is_some() == expand
+            assert a.notice == failure && !a.agent.error.is_empty()
+        }
+    }
+}
+
 test "a file notice and a connection error stay independently readable and dismissible" {
     provide { ui.WindowHost, ui.desktop.Host.Memory } {
         let a = App { prefs: boobs.settings.Preferences {}, window: ui.WindowInfo { w: 920.0, h: 620.0 } }

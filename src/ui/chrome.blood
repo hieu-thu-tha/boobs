@@ -11,6 +11,7 @@ const ERROR: u32 = 0xfb9890
 const WARNING: u32 = 0xe0ae57
 const SUCCESS: u32 = 0x7ccd8e
 const INFO: u32 = 0x93baed
+const ACTION_INSET: f32 = 9.0
 
 fn color(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
@@ -34,6 +35,11 @@ fn heading(mut v: ui.View<Msg>, key: str, label: str) {
 
 fn space(mut v: ui.View<Msg>) {
     v.spacer("space", .Fill, .Fixed(1.0))
+}
+
+fn selected_marker(mut v: ui.View<Msg>) {
+    let st = back(mut v, FOCUS)
+    v.rect("selected", ui.Box { w: .Fixed(2.0), h: .Fixed(28.0), style: st })
 }
 
 fn short_label(mut v: ui.View<Msg>, label: str, width: f32, font: ui.Font = ui.Font.sized(13.0, 0)) -> str {
@@ -66,7 +72,7 @@ fn action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, tone: u32 = 
         bg: .Some(fill), color: .Some(color(if strong { 0xffffff } else if look == .Disabled { 0x898989 } else { tone })),
         hover_bg: .Some(color(if strong { 0xcf1c36 } else { 0x1a1a1a })),
         pressed_bg: .Some(color(if strong { 0xb71930 } else { DIVIDER })),
-        radius: 5.0, font: ui.Font.sized(13.0, 0), pad: ui.Insets.xy(9.0, 5.0),
+        radius: 5.0, font: ui.Font.sized(13.0, 0), pad: ui.Insets.xy(ACTION_INSET, 5.0),
         text_align: .Some(.Left), clip_children: true
     })
     if look == .Disabled { v.text_box(key, label, w, .Fixed(28.0), st) }

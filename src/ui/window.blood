@@ -19,8 +19,11 @@ fn rail(a: App, mut v: ui.View<Msg>) {
                     action(mut v, item.path, "›   ${item.name}", .Folder(item.path.clone()), TEXT, .Fill)
                 } else {
                     let selected = a.tab < a.tabs.len() && a.tabs[a.tab].path == item.path
-                    action(mut v, item.path, "    ${item.name}", .File(item.path.clone()), TEXT, .Fill,
-                        if selected { .Selected } else { .Neutral })
+                    v.row(item.path, ui.Box {}) { mut v =>
+                        if selected { selected_marker(mut v) }
+                        action(mut v, "pick", "    ${item.name}", .File(item.path.clone()), TEXT, .Fill,
+                            if selected { .Selected } else { .Neutral })
+                    }
                 }
             }
         }
@@ -37,7 +40,10 @@ fn rail(a: App, mut v: ui.View<Msg>) {
                 if t.archived != a.archived || !std.text.ascii_lower_str(t.title).contains(std.text.ascii_lower_str(a.search)) { continue }
                 let picked = i == a.agent.selected
                 v.col(t.id.value, ui.Box { gap: 1.0 }) { mut v =>
-                    action(mut v, "pick", t.title, .Session(i), TEXT, .Fill, if picked { .Selected } else { .Neutral })
+                    v.row("title", ui.Box {}) { mut v =>
+                        if picked { selected_marker(mut v) }
+                        action(mut v, "pick", t.title, .Session(i), TEXT, .Fill, if picked { .Selected } else { .Neutral })
+                    }
                     text(mut v, "state", "   ${boobs.sync.label(t)}", session_tone(t), 12.0)
                 }
             }
@@ -263,7 +269,9 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
                 v.rect("mark", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: brand })
                 heading(mut v, "brand", "BOOBS")
                 action(mut v, "rail", "Sessions", .Rail, TEXT, .Hug, if a.prefs.rail { .Selected } else { .Neutral })
-                action(mut v, "folder", "Project", .Show(.Project))
+                let project = if a.prefs.root.is_empty() { "Open project…" }
+                    else { short_label(mut v, filename(a.prefs.root), w * 0.24) }
+                action(mut v, "folder", project, .Show(.Project))
                 action(mut v, "session", "+ Session", .Show(.New))
                 space(mut v)
                 action(mut v, "find", "Find", .Show(.Find), MUTED)
@@ -295,19 +303,45 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
 
 fn status(a: App, mut v: ui.View<Msg>, w: f32) {
     let row = bar(mut v, 30.0)
+    let meta = ui.Font.sized(12.0, 0)
+    let control = ui.Font.sized(13.0, 0)
+    let branch = short_label(mut v, a.branch, 124.0, meta)
+    let file = v.measure_text(a.notice, control)
+    let agent = v.measure_text(a.agent.error, control)
+    let both = !a.agent.error.is_empty() && !a.notice.is_empty()
+    // The fixed neighbors are the branch, spacer, encoding and gaze button.
+    // Each extra action needs two insets and one more gap.
+    let neighbors = v.measure_text(branch, meta) + v.measure_text("UTF-8", meta) + v.measure_text(a.gaze.status, control)
+    let fixed = row.pad.left + row.pad.right + neighbors + 2.0 * ACTION_INSET + 3.0 * row.gap
+    let extra = 2.0 * ACTION_INSET + row.gap
+    let room = w - fixed - (if both { 2.0 } else { 1.0 }) * extra
+    let overflow = file + agent > room || a.notice.contains("\n") || a.agent.error.contains("\n")
+    let toggle = if a.notice_details { "Hide" } else { "Details" }
+    let budget = if overflow { room - v.measure_text("Details", control) - extra } else { room }
+    if overflow && a.notice_details {
+        let bg = back(mut v, RAISED)
+        v.scroll("notice-details", ui.Box { h: .Fixed(80.0), style: bg, pad: ui.Insets.all(9.0), gap: 5.0 }) { mut v =>
+            if !a.notice.is_empty() {
+                let style = ink(mut v, TEXT)
+                v.text_box("notice", a.notice, .Fill, .Hug, style)
+            }
+            if !a.agent.error.is_empty() {
+                let style = ink(mut v, ERROR)
+                v.text_box("agent-error", a.agent.error, .Fill, .Hug, style)
+            }
+        }
+    }
     v.row("status", row) { mut v =>
-        let branch = short_label(mut v, a.branch, 124.0, ui.Font.sized(12.0, 0))
         text(mut v, "branch", branch, MUTED, 12.0)
-        let both = !a.agent.error.is_empty() && !a.notice.is_empty()
-        let max_label = (w - 340.0) / (if both { 2.0 } else { 1.0 })
         if !a.notice.is_empty() {
-            let label = short_label(mut v, a.notice, max_label)
+            let label = short_label(mut v, a.notice, std.num.max(budget / 2.0, budget - agent))
             action(mut v, "notice", label, .DismissNotice)
         }
         if !a.agent.error.is_empty() {
-            let label = short_label(mut v, a.agent.error, max_label)
+            let label = short_label(mut v, a.agent.error, std.num.max(budget / 2.0, budget - file))
             action(mut v, "agent-error", label, .DismissAgentError, ERROR)
         }
+        if overflow { action(mut v, "details", toggle, .NoticeDetails) }
         space(mut v)
         text(mut v, "format", "UTF-8", MUTED, 12.0)
         action(mut v, "gaze", a.gaze.status, .Show(.Gaze), if a.gaze.live { WARNING } else { MUTED })

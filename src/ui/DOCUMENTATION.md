@@ -10,9 +10,12 @@ to the file and prompt number shown when the action was created.
 Use separate ticketed keys for tab and quit confirmations: an old press
 must not activate a different Discard button after a redraw.
 
-[Shared controls](chrome.blood) implement the Bloodline shell. Measure long
-labels before reserving space for actions. File notices and connection errors
-remain visible together and dismiss independently.
+[Shared controls](chrome.blood) implement the Bloodline shell. Keep the
+project basename in the toolbar and a separate leading marker on selected
+file and session rows so hover cannot hide selection. Measure the branch,
+encoding and gaze status before shortening file notices or connection errors.
+**Details** shows both full messages in a scrollable area without dismissing
+either one. Activate a message in the status bar to dismiss that message.
 
 Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
 the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).
