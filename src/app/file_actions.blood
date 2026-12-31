@@ -1,0 +1,192 @@
+namespace boobs
+
+priv enum CloseIntent { None, Tab(str), Quit }
+
+priv const SAVING_NOTICE: str = "Waiting for pending saves."
+
+priv fn save(mut a: App, original: Option<str> = .None) {
+    if a.tab >= a.tabs.len() { return }
+    let doc = a.tabs[a.tab]
+    if a.saving.contains(doc.path) {
+        a.notice = "A save is already pending for this file. Save newer edits after it finishes."
+        return
+    }
+    // An explicit overwrite consents only to replacing the revision reported
+    // by the conflict. A newer disk revision still requires a choice.
+    a.work.push(boobs.workspace.Request {
+        action: .Save, generation: a.revision, root: a.prefs.root.clone(),
+        path: doc.path.clone(), text: boobs.editor.contents(doc),
+        original: original.clone() ?? doc.original.clone()
+    })
+    let _ = a.reloads.remove(doc.path)
+    let _ = a.saving.insert(doc.path.clone())
+    a.notice = ""
+    if a.panel == .Conflict {
+        if doc.path != a.conflict_path { return }
+        clear_conflict(mut a)
+    }
+    a.panel = .None
+}
+
+priv fn clear_conflict(mut a: App) {
+    a.conflict_path = ""
+    a.conflict_text = ""
+}
+
+priv fn dismiss_conflict(mut a: App) {
+    clear_conflict(mut a)
+    a.panel = .None
+}
+
+priv fn select_file_tab(mut a: App, i: u64) {
+    if a.panel == .Conflict && a.tabs[i].path != a.conflict_path { dismiss_conflict(mut a) }
+    a.tab = i
+}
+
+priv fn current_conflict(a: App, path: str, prompt: u64) -> bool {
+    a.panel == .Conflict && a.conflict_path == path && a.conflict_prompt == prompt &&
+        a.tab < a.tabs.len() && a.tabs[a.tab].path == path &&
+        !a.saving.contains(path) && !boobs.editor.composing(a.tabs[a.tab])
+}
+
+priv fn overwrite_conflict(mut a: App, path: str, prompt: u64) {
+    if current_conflict(a, path, prompt) { save(mut a, .Some(a.conflict_text.clone())) }
+}
+
+priv fn reload_conflict(mut a: App, path: str, prompt: u64) {
+    if !current_conflict(a, path, prompt) { return }
+    a.reloads.insert(path.clone(), prompt)
+    a.work.push(boobs.workspace.Request {
+        action: .Read, root: a.prefs.root.clone(), path: path.clone(),
+        generation: a.revision, reload: .Some(prompt)
+    })
+    dismiss_conflict(mut a)
+    a.notice = ""
+}
+
+priv fn settle_reload(mut a: App, e: boobs.workspace.Event, prompt: u64) {
+    if a.reloads.get_cloned(e.path) != .Some(prompt) { return }
+    let _ = a.reloads.remove(e.path)
+    let .Some(i) = file_index(a, e.path) else { return }
+    if !e.error.is_empty() {
+        a.notice = "Could not reload ${filename(e.path)}. Edits kept. ${e.error}"
+        return
+    }
+    a.tabs[i] = boobs.editor.open_file(e.path, e.text)
+}
+
+// Revoke the queued read before a possible edit, even if Undo restores the
+// same bytes. Navigation and clipboard Copy do not change the draft.
+priv fn file_edit_intent(e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Text { text } | .Composing { text, .. } => !text.is_empty(),
+        .Key { key, .. } => match ui.edit_key(key, e.mods) {
+            .Cut | .Paste | .Delete { .. } | .Undo | .Redo => true
+            .Pass => (key is .Enter | .Space | .Tab) || (e.mods.cmd && key == (ui.KeyIn.Char { ch: 'y' }))
+            _ => false
+        },
+        _ => false
+    }
+}
+
+priv fn file_edited(mut a: App) {
+    let path = a.tabs[a.tab].path
+    let _ = a.reloads.remove(path)
+    if a.panel == .Conflict && a.conflict_path == path { a.conflict_prompt += 1 }
+    if a.panel == .Quit || (a.panel == .Close && a.close_path == path) { a.close_prompt += 1 }
+}
+
+priv fn settle_save(mut a: App, e: boobs.workspace.Event) {
+    let _ = a.saving.remove(e.path)
+    if e.conflict || !e.error.is_empty() {
+        if a.close_after_save is .Quit { a.close_after_save = .None }
+        if a.close_after_save is .Tab(path) && path == e.path { a.close_after_save = .None }
+        if !e.error.is_empty() {
+            a.notice = e.error.clone()
+        } else {
+            a.notice = "${filename(e.path)} changed on disk."
+            if a.panel != .Conflict || a.conflict_path == e.path {
+                if file_index(a, e.path) is .Some(i) {
+                    a.tab = i
+                    a.conflict_path = e.path.clone()
+                    a.conflict_text = e.text.clone()
+                    a.conflict_prompt += 1
+                    a.panel = .Conflict
+                }
+            }
+        }
+        return
+    }
+    if file_index(a, e.path) is .Some(i) { boobs.editor.saved(mut a.tabs[i], e.text) }
+    if a.notice.is_empty() || a.notice == SAVING_NOTICE {
+        a.notice = "Saved ${filename(e.path)}"
+    }
+}
+
+priv fn request_quit(mut a: App, mut cmds: ui.Cmds<Msg>, discard: bool) {
+    a.close_after_save = .None
+    if !a.saving.is_empty() {
+        a.close_after_save = .Quit
+        a.notice = SAVING_NOTICE
+        a.panel = .None
+    } else if !discard && unsaved(a) {
+        if a.panel != .Quit { a.close_prompt += 1 }
+        a.panel = .Quit
+    } else {
+        cmds.quit()
+    }
+}
+
+priv fn request_tab_close(mut a: App) {
+    if a.tab >= a.tabs.len() { return }
+    let path = a.tabs[a.tab].path.clone()
+    a.close_after_save = .None
+    close_tab(mut a, path, false)
+}
+
+priv fn discard_tab(mut a: App, path: str, prompt: u64) {
+    // Only the live dialog can authorize discarding its captured file.
+    if a.panel != .Close || a.close_path != path || a.close_prompt != prompt { return }
+    if a.saving.contains(path) { return }
+    close_tab(mut a, path, true)
+}
+
+priv fn close_tab(mut a: App, path: str, discard: bool) {
+    let .Some(i) = file_index(a, path) else { return }
+    if a.saving.contains(path) {
+        a.close_after_save = .Tab(path.clone())
+        a.notice = SAVING_NOTICE
+        a.panel = .None
+        return
+    }
+    if !discard && boobs.editor.dirty(a.tabs[i]) {
+        if a.panel != .Close || a.close_path != path {
+            a.close_prompt += 1
+            a.close_path = path.clone()
+            a.panel = .Close
+        }
+        return
+    }
+    let _ = a.tabs.remove(i) ?? return
+    let _ = a.reloads.remove(path)
+    if i <= a.tab && a.tab > 0 { a.tab -= 1 }
+    if a.conflict_path == path { clear_conflict(mut a) }
+    a.close_path = ""
+    a.panel = .None
+}
+
+priv fn continue_close(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.panel == .Conflict { return }
+    match a.close_after_save {
+        .None => (),
+        .Quit => if a.saving.is_empty() {
+            a.close_after_save = .None
+            request_quit(mut a, mut cmds, false)
+        },
+        .Tab(path) => if !a.saving.contains(path) {
+            let target = path.clone()
+            a.close_after_save = .None
+            close_tab(mut a, target, false)
+        }
+    }
+}

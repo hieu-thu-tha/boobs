@@ -5,6 +5,10 @@
 to persistent objects, not incoming deltas. A control acting on a session
 must capture its ID before focus can move. Pairing credentials go directly
 from clipboard to the action handler, never into a label or the settings file.
+Tab actions identify a file by path. Bind Discard, Overwrite and Reload
+to the file and prompt number shown when the action was created.
+Use separate ticketed keys for tab and quit confirmations: an old press
+must not activate a different Discard button after a redraw.
 
 Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
 the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).

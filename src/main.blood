@@ -56,6 +56,7 @@ pub fn run(entry: Entry) -> u8
     defer std.sync.Channel.release(move points)
 
     let opened = false
+    let disk_finished = true
     provide { std.sys.Env.Snapshot } {
         scope {
             let api = fork { opencode.requests(normal, events) }
@@ -94,8 +95,6 @@ pub fn run(entry: Entry) -> u8
             std.sync.Channel.close(priority)
             std.sync.Channel.close(subscriptions)
             std.sync.Channel.close(events)
-            std.sync.Channel.close(disk_jobs)
-            std.sync.Channel.close(files)
             std.sync.Channel.close(gaze_jobs)
             std.sync.Channel.close(points)
 
@@ -103,11 +102,16 @@ pub fn run(entry: Entry) -> u8
             std.tasks.Task.cancel(move stops)
             std.tasks.Task.cancel(move stream)
             std.tasks.Task.cancel(move gaze)
+            disk_finished = finish_file_jobs(mut app, disk_jobs, files)
             std.tasks.Task.join_ok(move fs)
         }
     }
 
     if entry == .Verification && !probe.passed { return 4u8 }
+    if !disk_finished {
+        std.sys.Stdio.eprintln("A file save or preferences write did not finish successfully.")
+        return 5u8
+    }
     if opened { 0u8 } else { 2u8 }
 }
 

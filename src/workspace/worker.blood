@@ -8,6 +8,7 @@ pub struct Request {
     pub root: str
     pub path: str = ""
     pub generation: u64 = 0
+    pub reload: Option<u64> = .None
     pub text: str = ""
     pub original: str = ""
     pub force: bool = false
@@ -24,6 +25,7 @@ pub struct Event {
     pub action: Action
     pub generation: u64 = 0
     pub path: str = ""
+    pub reload: Option<u64> = .None
     pub text: str = ""
     pub error: str = ""
     pub conflict: bool = false
@@ -33,10 +35,12 @@ pub struct Event {
 }
 
 /// Provide std.sys.Env.Snapshot around the caller's task scope (SystemEnv is
-/// not fork-safe). Borrow both channels for the scope. Closing the input drains
-/// submitted work; closing the output also wakes a worker blocked on delivery.
+/// not fork-safe). Close input to finish submitted work, and read output until
+/// the worker closes it. Closing output from the caller abandons delivery.
 pub fn worker(input: std.sync.Channel<Request>, output: std.sync.Channel<Event>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    defer std.sync.Channel.close(output)
     loop {
         let request = input.recv() ?? return
         let event = handle(request)
@@ -46,8 +50,12 @@ pub fn worker(input: std.sync.Channel<Request>, output: std.sync.Channel<Event>)
 
 priv struct Problem { message: str }
 
-priv fn handle(request: Request) -> Event needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let event = Event { action: request.action, generation: request.generation, path: request.path.clone() }
+priv fn handle(request: Request) -> Event
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    let event = Event {
+        action: request.action, generation: request.generation, path: request.path.clone(), reload: request.reload
+    }
     if event.path.is_empty() && request.action is .List | .Diff {
         event.path = request.root.clone()
     }

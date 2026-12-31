@@ -1,0 +1,488 @@
+namespace boobs
+
+priv fn type_text(mut a: App, text: str, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, ui.desktop.Host }
+{
+    update(mut a, .Edit(ui.InputEvent {
+        kind: .Text { text: text.clone() }, mods: ui.Mods {}, rect: ui.Rect.new(0.0, 0.0, 8.0, 3.0),
+        x: 0.0, y: 0.0, time_ns: 1
+    }), mut cmds)
+}
+
+test "quit waits for an acknowledged save and prompts for newer edits" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks,
+        ui.WindowHost, ui.desktop.Host.Memory
+    } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-save-quit")?
+        defer std.r#test.TempDir.close(move temp)?
+        for newer in [false, true] {
+            let path = temp.join("note.txt")?
+            let raw = "\u{FEFF}first\r\nlast\n"
+            std.sys.write_text(path, raw)?
+            let a = App { prefs: boobs.settings.Preferences { root: temp.path() }, revision: 7 }
+            a.tabs.push(boobs.editor.open_file(path, raw))
+            let cmds = ui.Cmds.new<Msg>()
+            type_text(mut a, "submitted", mut cmds)
+            update(mut a, .Save, mut cmds)
+            update(mut a, .Save, mut cmds)
+            assert a.work.len() == 1
+            let written = boobs.editor.contents(a.tabs[0])
+            let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+            let files = std.sync.Channel.new<boobs.workspace.Event>(1)
+            defer std.sync.Channel.release(move jobs)
+            defer std.sync.Channel.release(move files)
+            send_file_jobs(mut a, jobs)
+            update(mut a, .Quit, mut cmds)
+            assert a.work.is_empty() && cmds.is_empty() && a.panel == .None
+            // A stale acknowledgment must not release the current save.
+            result(mut a, boobs.workspace.Event { action: .Save, path: path.clone(), text: "stale", generation: 6 })
+            update(mut a, .Tick, mut cmds)
+            assert cmds.is_empty() && a.saving.contains(path) && a.panel == .None
+            if newer { type_text(mut a, "newer", mut cmds) }
+            let expected = boobs.editor.contents(a.tabs[0])
+            scope {
+                let worker = fork { boobs.workspace.worker(jobs, files) }
+                defer std.tasks.Task.join_ok(move worker)
+                std.sync.Channel.close(jobs)
+                result(mut a, files.recv()?)
+            }
+            update(mut a, .Tick, mut cmds)
+            assert std.sys.Fs.read_text(path)? == written && a.tabs[0].original == written
+            assert written.starts_with("\u{FEFF}") && written.ends_with("\r\nlast\n")
+            assert boobs.editor.contents(a.tabs[0]) == expected && boobs.editor.dirty(a.tabs[0]) == newer
+            if newer { assert cmds.is_empty() && a.panel == .Quit }
+            else { assert cmds.pop() is .Some(.Quit) }
+        }
+    }
+}
+
+test "a failed save cancels deferred quit and keeps the draft and error visible" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks,
+        ui.WindowHost, ui.desktop.Host.Memory
+    } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-save-error")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("failed.txt")?
+        let other = temp.join("success.txt")?
+        std.sys.write_text(path, "")?
+        std.sys.write_text(other, "")?
+        let a = App { prefs: boobs.settings.Preferences { root: temp.path() } }
+        a.tabs = [boobs.editor.open_file(path, ""), boobs.editor.open_file(other, "")]
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "keep this draft", mut cmds)
+        update(mut a, .Save, mut cmds)
+        update(mut a, .Tab(other.clone()), mut cmds)
+        type_text(mut a, "success", mut cmds)
+        update(mut a, .Save, mut cmds)
+        update(mut a, .Quit, mut cmds)
+        assert cmds.is_empty() && a.panel == .None
+        std.sys.Fs.remove(path)?
+        let jobs = std.sync.Channel.new<boobs.workspace.Request>(2)
+        let files = std.sync.Channel.new<boobs.workspace.Event>(2)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move files)
+        send_file_jobs(mut a, jobs)
+        scope {
+            let worker = fork { boobs.workspace.worker(jobs, files) }
+            defer std.tasks.Task.join_ok(move worker)
+            std.sync.Channel.close(jobs)
+            let failed = files.recv()?
+            assert failed.path == path && !failed.error.is_empty()
+            result(mut a, failed)
+            result(mut a, files.recv()?)
+            assert a.notice == failed.error
+        }
+        update(mut a, .Tick, mut cmds)
+        assert cmds.is_empty() && a.panel == .None
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.read_text(other)? == "success"
+        assert boobs.editor.dirty(a.tabs[0]) && boobs.editor.contents(a.tabs[0]) == "keep this draft"
+        assert a.saving.is_empty()
+        update(mut a, .Quit, mut cmds)
+        assert cmds.is_empty() && a.panel == .Quit
+    }
+}
+
+test "overwrite confirms only the observed external revision and reload protects newer edits" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks,
+        ui.WindowHost, ui.desktop.Host.Memory
+    } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-overwrite")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("conflict.txt")?
+        std.sys.write_text(path, "base")?
+        let a = App { prefs: boobs.settings.Preferences { root: temp.path() } }
+        a.tabs.push(boobs.editor.open_file(path, "base"))
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "draft", mut cmds)
+        let draft = boobs.editor.contents(a.tabs[0])
+        update(mut a, .Save, mut cmds)
+        update(mut a, .Quit, mut cmds)
+        let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+        let files = std.sync.Channel.new<boobs.workspace.Event>(1)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move files)
+        scope {
+            let worker = fork { boobs.workspace.worker(jobs, files) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer std.sync.Channel.close(jobs)
+            std.sys.write_text(path, "first external")?
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            update(mut a, .Tick, mut cmds)
+            assert a.panel == .Conflict && cmds.is_empty()
+            assert boobs.editor.contents(a.tabs[0]) == draft
+
+            std.sys.write_text(path, "newer external")?
+            update(mut a, .Overwrite { path: path.clone(), prompt: a.conflict_prompt }, mut cmds)
+            assert a.work.len() == 1 && a.work[0].original == "first external" && !a.work[0].force
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert a.panel == .Conflict && std.sys.Fs.read_text(path)? == "newer external"
+            assert boobs.editor.contents(a.tabs[0]) == draft
+
+            update(mut a, .Reload { path: path.clone(), prompt: a.conflict_prompt }, mut cmds)
+            assert a.work.len() == 1 && a.work[0].reload.is_some()
+            assert boobs.editor.contents(a.tabs[0]) == draft && a.tabs[0].original == "base"
+            type_text(mut a, "keep", mut cmds)
+            let edited = boobs.editor.contents(a.tabs[0])
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert boobs.editor.dirty(a.tabs[0]) && boobs.editor.contents(a.tabs[0]) == edited
+            assert a.tabs[0].original == "base"
+
+            update(mut a, .Save, mut cmds)
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert a.panel == .Conflict
+            update(mut a, .Overwrite { path: path.clone(), prompt: a.conflict_prompt }, mut cmds)
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert std.sys.Fs.read_text(path)? == edited && !boobs.editor.dirty(a.tabs[0])
+        }
+    }
+}
+
+test "closing a saving tab keeps its identity when another tab is selected" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("target", ""), boobs.editor.open_file("other", "")]
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "first draft", mut cmds)
+        update(mut a, .Save, mut cmds)
+        update(mut a, .Close, mut cmds)
+        assert a.panel == .None && a.tabs.len() == 2
+        type_text(mut a, "later edits", mut cmds)
+        update(mut a, .Tab("other"), mut cmds)
+        type_text(mut a, "other draft", mut cmds)
+        result(mut a, boobs.workspace.Event { action: .Save, path: "target", text: "first draft" })
+        update(mut a, .Tick, mut cmds)
+        assert a.panel == .Close && a.close_path == "target" && a.tabs.len() == 2
+        let canceled = Msg.DiscardTab { path: "target", prompt: a.close_prompt }
+        update(mut a, .Show(.None), mut cmds)
+        update(mut a, canceled.clone(), mut cmds)
+        assert a.panel == .None && a.close_path == "" && a.tabs.len() == 2
+        assert boobs.editor.contents(a.tabs[0]) == "first draftlater edits"
+        assert boobs.editor.contents(a.tabs[1]) == "other draft"
+
+        // Reopening the same prompt does not revive its old confirmation.
+        update(mut a, .Tab("target"), mut cmds)
+        update(mut a, .Close, mut cmds)
+        assert a.panel == .Close && a.close_path == "target"
+        update(mut a, move canceled, mut cmds)
+        assert a.tabs.len() == 2
+        let retargeted = Msg.DiscardTab { path: "target", prompt: a.close_prompt }
+
+        update(mut a, .Tab("other"), mut cmds)
+        update(mut a, .Close, mut cmds)
+        assert a.panel == .Close && a.close_path == "other"
+        update(mut a, move retargeted, mut cmds)
+        assert a.tabs.len() == 2
+        let discard = Msg.DiscardTab { path: "other", prompt: a.close_prompt }
+        update(mut a, .Tab("target"), mut cmds)
+        update(mut a, move discard, mut cmds)
+        assert a.tabs.len() == 1 && a.tabs[0].path == "target" && a.tab == 0
+        assert boobs.editor.contents(a.tabs[0]) == "first draftlater edits"
+    }
+}
+
+test "failed conflict reload keeps the original draft and undo until a real reload succeeds" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks,
+        ui.WindowHost, ui.desktop.Host.Memory
+    } {
+        let temp = std.r#test.TempDir.with_prefix("boobs-reload-missing")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("note.txt")?
+        let a = App { prefs: boobs.settings.Preferences { root: temp.path() } }
+        a.tabs.push(boobs.editor.open_file(path, "base"))
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "draft ", mut cmds)
+        std.sys.write_text(path, "external")?
+        update(mut a, .Save, mut cmds)
+        let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+        let files = std.sync.Channel.new<boobs.workspace.Event>(1)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move files)
+        scope {
+            let worker = fork { boobs.workspace.worker(jobs, files) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer std.sync.Channel.close(jobs)
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert a.panel == .Conflict
+            std.sys.Fs.remove(path)?
+            update(mut a, .Reload { path: path.clone(), prompt: a.conflict_prompt }, mut cmds)
+            send_file_jobs(mut a, jobs)
+            let failed = files.recv()?
+            assert !failed.error.is_empty()
+            result(mut a, failed)
+            assert a.notice.contains("Edits kept.")
+            assert boobs.editor.contents(a.tabs[0]) == "draft base" && a.tabs[0].original == "base"
+            update(mut a, .Undo, mut cmds)
+            assert boobs.editor.contents(a.tabs[0]) == "base"
+            update(mut a, .Redo, mut cmds)
+            assert boobs.editor.contents(a.tabs[0]) == "draft base"
+
+            std.sys.write_text(path, "new external")?
+            update(mut a, .Save, mut cmds)
+            send_file_jobs(mut a, jobs)
+            result(mut a, files.recv()?)
+            assert a.panel == .Conflict
+            update(mut a, .Reload { path: path.clone(), prompt: a.conflict_prompt }, mut cmds)
+            std.sys.write_text(path, "latest external")?
+            send_file_jobs(mut a, jobs)
+            let reloaded = files.recv()?
+            assert reloaded.reload.is_some() && reloaded.error.is_empty()
+            result(mut a, reloaded)
+            assert a.notice.is_empty() && a.tabs[0].original == "latest external" && !boobs.editor.dirty(a.tabs[0])
+            type_text(mut a, "new draft ", mut cmds)
+            result(mut a, reloaded)
+            assert boobs.editor.contents(a.tabs[0]) == "new draft latest external"
+        }
+    }
+}
+
+test "a canceled conflict choice cannot apply to a new file" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", "base A"), boobs.editor.open_file("beta", "base B")]
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "draft ", mut cmds)
+        result(mut a, boobs.workspace.Event { action: .Save, path: "alpha", conflict: true, text: "disk A" })
+        let ticket = a.conflict_prompt
+        let old_overwrite = Msg.Overwrite { path: "alpha", prompt: ticket }
+        let old_reload = Msg.Reload { path: "alpha", prompt: ticket }
+        update(mut a, .Show(.None), mut cmds)
+        update(mut a, .Tab("beta"), mut cmds)
+        type_text(mut a, "draft ", mut cmds)
+        result(mut a, boobs.workspace.Event { action: .Save, path: "beta", conflict: true, text: "disk B" })
+        update(mut a, old_overwrite.clone(), mut cmds)
+        update(mut a, old_reload.clone(), mut cmds)
+        assert a.work.is_empty() && a.conflict_path == "beta"
+        update(mut a, .Tab("alpha"), mut cmds)
+        update(mut a, .Tab("beta"), mut cmds)
+        assert a.panel == .None
+        result(mut a, boobs.workspace.Event { action: .Save, path: "alpha", conflict: true, text: "new disk A" })
+        assert a.conflict_prompt != ticket
+        update(mut a, move old_overwrite, mut cmds)
+        update(mut a, move old_reload, mut cmds)
+        assert a.work.is_empty() && a.conflict_path == "alpha" && a.conflict_text == "new disk A"
+
+        let before_edit = a.conflict_prompt
+        type_text(mut a, "later ", mut cmds)
+        update(mut a, .Reload { path: "alpha", prompt: before_edit }, mut cmds)
+        assert a.work.is_empty() && a.conflict_prompt != before_edit
+    }
+}
+
+test "reload replies cannot replace a changed revision or tab lifetime or move focus" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        for scenario in ["undo", "save", "closed", "reopened", "project", "other tab"] {
+            let a = App { prefs: boobs.settings.Preferences { root: "/fixture" } }
+            let cmds = ui.Cmds.new<Msg>()
+            result(mut a, boobs.workspace.Event { action: .Read, path: "/fixture/alpha", text: "base" })
+            if scenario != "project" { type_text(mut a, "draft ", mut cmds) }
+            result(mut a, boobs.workspace.Event { action: .Save, path: "/fixture/alpha", conflict: true, text: "external" })
+            let path = a.conflict_path.clone()
+            let ticket = a.conflict_prompt
+            update(mut a, .Reload { path: path.clone(), prompt: ticket }, mut cmds)
+            let reply = boobs.workspace.Event { action: .Read, path: path.clone(), reload: .Some(ticket), text: "external" }
+            result(mut a, boobs.workspace.Event { reload: .Some(ticket + 1), ..reply.clone() })
+            result(mut a, boobs.workspace.Event { generation: 9, ..reply.clone() })
+            assert a.tabs[0].original == "base" && a.reloads.contains(path)
+            if scenario == "undo" {
+                // Even undo back to the approved bytes is a newer revision.
+                update(mut a, .Edit(ui.InputEvent {
+                    kind: .Key { key: .Space, repeat: false }, mods: ui.Mods {}, rect: ui.Rect.new(0.0, 0.0, 8.0, 3.0),
+                    x: 0.0, y: 0.0, time_ns: 1
+                }), mut cmds)
+                update(mut a, .Undo, mut cmds)
+                assert boobs.editor.contents(a.tabs[0]) == "draft base"
+            } else if scenario == "save" {
+                update(mut a, .Save, mut cmds)
+                result(mut a, boobs.workspace.Event { action: .Save, path: path.clone(), text: "draft base" })
+            } else if scenario == "project" {
+                update(mut a, .Project("/fixture-new"), mut cmds)
+            } else if scenario == "other tab" {
+                result(mut a, boobs.workspace.Event { action: .Read, path: "/fixture/beta", text: "keep focus" })
+            } else {
+                update(mut a, .Close, mut cmds)
+                update(mut a, .DiscardTab { path: path.clone(), prompt: a.close_prompt }, mut cmds)
+                if scenario == "reopened" {
+                    update(mut a, .File(path.clone()), mut cmds)
+                    result(mut a, boobs.workspace.Event { action: .Read, path: path.clone(), text: "reopened" })
+                }
+            }
+            result(mut a, reply)
+            assert a.reloads.is_empty()
+            if scenario == "closed" || scenario == "project" { assert a.tabs.is_empty() }
+            else if scenario == "other tab" {
+                assert a.tabs.len() == 2 && a.tab == 1 && a.tabs[1].path == "/fixture/beta"
+                assert boobs.editor.contents(a.tabs[0]) == "external"
+            }
+            else {
+                assert a.tabs.len() == 1 && a.tabs[0].path == path
+                assert boobs.editor.contents(a.tabs[0]) == if scenario == "reopened" { "reopened" } else { "draft base" }
+            }
+        }
+    }
+}
+
+test "conflict panel buttons activate only their live prompt" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", "base"), boobs.editor.open_file("beta", "base")]
+        let cmds = ui.Cmds.new<Msg>()
+        let scene = ui.Scene.open<Msg>(512, 1270.0, 800.0)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let panel = ui.key("surface").child("root").child("panel")
+        for (button, path) in [("keep", "alpha"), ("reload", "beta")] {
+            update(mut a, .Tab(path.clone()), mut cmds)
+            type_text(mut a, "draft ", mut cmds)
+            let conflict = boobs.workspace.Event { action: .Save, path: path.clone(), conflict: true, text: "external" }
+            result(mut a, conflict)
+            let old = panel.child("$button-${a.conflict_prompt}")
+            // Even a new observation on the same open path replaces its prompt.
+            result(mut a, boobs.workspace.Event { text: "newer external", ..conflict })
+            let live = panel.child("$button-${a.conflict_prompt}")
+            scene.invalidate()
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { state, mut v => draw(.Main, state, mut v) }
+            assert scene.rect_of(old).is_none() && scene.rect_of(live).is_some()
+            let previous = a.work.len()
+            for id in [old, live] {
+                scene.input_with(mut a, .Activate { id }, { state, mut v => draw(.Main, state, mut v) }) {
+                    mut state, move msg, move c =>
+                        update(mut state, move msg, mut c)
+                    move c
+                }
+                if id == old { assert a.work.len() == previous && a.panel == .Conflict }
+            }
+            assert a.work.len() == previous + 1 && a.work[previous].path == path && a.panel == .None
+            if button == "keep" {
+                assert a.work[previous].action == .Save && a.work[previous].original == "newer external"
+            } else {
+                assert a.work[previous].action == .Read && a.work[previous].reload == .Some(a.conflict_prompt)
+            }
+            assert boobs.editor.contents(a.tabs[a.tab]) == "draft base"
+        }
+    }
+}
+
+test "a second close request never discards a dirty tab" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", ""), boobs.editor.open_file("beta", "")]
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "alpha draft", mut cmds)
+        update(mut a, .Tab("beta"), mut cmds)
+        type_text(mut a, "beta draft", mut cmds)
+        update(mut a, .Tab("alpha"), mut cmds)
+        update(mut a, .Close, mut cmds)
+        update(mut a, .Close, mut cmds)
+        assert a.tabs.len() == 2 && a.close_path == "alpha"
+        update(mut a, .Tab("beta"), mut cmds)
+        update(mut a, .Close, mut cmds)
+        assert a.tabs.len() == 2 && a.close_path == "beta"
+        assert boobs.editor.contents(a.tabs[0]) == "alpha draft"
+        assert boobs.editor.contents(a.tabs[1]) == "beta draft"
+    }
+}
+
+test "window tab close and panel discard dispatch different actions" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", "")]
+        let cmds = ui.Cmds.new<Msg>()
+        type_text(mut a, "alpha draft", mut cmds)
+        let scene = ui.Scene.open<Msg>(512, 1270.0, 800.0)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let root = ui.key("surface").child("root")
+        let close = root.child("workspace").child("center").child("tabs").child("close")
+        for step in 0..3u64 {
+            let id = if step < 2 { close } else { root.child("panel").child("discard-${a.close_prompt}") }
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+            scene.input_with(mut a, .Activate { id }, { a, mut v => draw(.Main, a, mut v) }) {
+                mut a, move msg, move c =>
+                    update(mut a, move msg, mut c)
+                c
+            }
+            if id == close { assert a.tabs.len() == 1 && a.panel == .Close }
+        }
+        assert a.tabs.is_empty() && a.panel == .None
+        let old = Msg.DiscardTab { path: "alpha", prompt: a.close_prompt }
+        result(mut a, boobs.workspace.Event { action: .Read, path: "alpha", text: "new" })
+        type_text(mut a, "retained ", mut cmds)
+        update(mut a, .Close, mut cmds)
+        update(mut a, move old, mut cmds)
+        assert a.tabs.len() == 1 && a.panel == .Close && boobs.editor.contents(a.tabs[0]) == "retained new"
+    }
+}
+
+test "a stale Discard activation cannot close another tab or confirm Quit" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", ""), boobs.editor.open_file("beta", "")]
+        let cmds = ui.Cmds.new<Msg>()
+        let scene = ui.Scene.open<Msg>(512, 1270.0, 800.0)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let panel = ui.key("surface").child("root").child("panel")
+        let old = panel
+        for path in ["alpha", "beta", ""] {
+            if path.is_empty() { update(mut a, .Quit, mut cmds) }
+            else {
+                update(mut a, .Tab(path.clone()), mut cmds)
+                type_text(mut a, "draft", mut cmds)
+                update(mut a, .Close, mut cmds)
+            }
+            scene.invalidate()
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+            let prefix = if path.is_empty() { "quit" } else { "discard" }
+            let live = panel.child("$prefix-${a.close_prompt}")
+            assert scene.rect_of(live).is_some()
+            if path != "alpha" {
+                assert scene.rect_of(old).is_none()
+                scene.input_with(mut a, .Activate { id: old }, { a, mut v => draw(.Main, a, mut v) }) {
+                    mut a, move msg, move c =>
+                        update(mut a, move msg, mut c)
+                    assert c.is_empty()
+                    c
+                }
+                assert a.tabs.len() == 2
+            }
+            old = live
+        }
+        let stale = Msg.Exit(a.close_prompt)
+        update(mut a, .Show(.None), mut cmds)
+        update(mut a, .Quit, mut cmds)
+        update(mut a, move stale, mut cmds)
+        assert a.panel == .Quit && cmds.is_empty()
+        update(mut a, .Exit(a.close_prompt), mut cmds)
+        assert cmds.pop() is .Some(.Quit)
+    }
+}
