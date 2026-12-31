@@ -6,6 +6,11 @@ checked against pinned SHA-256 values before extraction. Refresh these from
 the release assets only with a CTO-approved version change. Keep macOS
 archives flat; the executables are at the root.
 
+Windows Git Bash can extract both verified ZIPs with `unzip` or, if absent,
+the `python` supplied by the native workflow. The macOS OpenCode ZIP uses
+`unzip` to preserve executable permissions. [The offline bootstrap test](../tests/test_bootstrap.py)
+exercises the Windows fallback and checksum rejection in a temporary shell.
+
 The [camera helper](gaze/DOCUMENTATION.md) has its own isolated Python runtime.
 No build, test or startup command should activate a real camera.
 

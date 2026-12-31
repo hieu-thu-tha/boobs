@@ -34,7 +34,13 @@ fetch() {
     echo "$digest  $file" | shasum -a 256 -c -
   fi
   case "$file" in
-    *.zip) unzip -oq "$file" -d "$into" ;;
+    *.zip)
+      if [ "$blood" = windows-x86_64.zip ] && ! command -v unzip >/dev/null 2>&1; then
+        # Git Bash on the Windows runner lacks unzip. CI already supplies Python.
+        python -I -m zipfile -e "$file" "$into"
+      else
+        unzip -oq "$file" -d "$into"
+      fi ;;
     *) tar -xzf "$file" -C "$into" ;;
   esac
 }
