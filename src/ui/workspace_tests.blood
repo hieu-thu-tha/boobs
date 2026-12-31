@@ -240,6 +240,20 @@ test "opening a fifth file keeps its tab fully inside the minimum viewport" {
     let .Some(viewport) = scene.rect_of(tabs) else { assert false; return }
     let .Some(active) = scene.rect_of(tabs.child("tab-grid").child(path).child("tab")) else { assert false; return }
     assert active.y >= viewport.y && active.y + active.h <= viewport.y + viewport.h
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let other = "/review/two.blood"
+        let prior = tabs.child("other-tabs").child("grid").child(other).child("tab")
+        for e in [ui.Input.Focus { id: prior }, .Key { key: .Enter, mods: ui.Mods {} }] {
+            scene.input_with(mut a, e, workspace_scene) { mut state, move msg, move c =>
+                update(mut state, move msg, mut c)
+                move c
+            }
+            if e is .Focus { .. } { assert scene.focused() == prior }
+        }
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+        assert a.tabs[a.tab].path == other
+        assert scene.focused() == tabs.child("tab-grid").child(other).child("tab")
+    }
 }
 
 test "removing the editor cancels its preedit without touching committed text or composer" {

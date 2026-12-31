@@ -95,9 +95,11 @@ fn file_browser(a: App, mut v: ui.View<Msg>, width: f32, open: bool) {
     }
 }
 
+fn file_tab_slots(width: f32) -> u64 { std.num.max(1u64, (width / 125.0).to_u64()) }
+
 fn file_tabs(a: App, mut v: ui.View<Msg>, width: f32) {
     let st = back(mut v, SIDEBAR)
-    let slots = std.num.max(1u64, (width / 125.0).to_u64())
+    let slots = file_tab_slots(width)
     let slot_width = (width - 12.0) / slots.to_f32()
     let rows = (a.tabs.len() + slots - 1) / slots
     let tracks = Vec.filled<ui.GridTrack>(slots, .Fixed(slot_width))

@@ -317,6 +317,11 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Tab(path) => if file_index(a, path) is .Some(ix) {
             select_file_tab(mut a, ix)
             show_context(mut a, .Files)
+            let slots = file_tab_slots(split_layout(a, a.window.w).context)
+            if a.tabs.len() > slots * 2 {
+                let tabs = ui.key("surface").child("root").child("workspace").child("center").child("tabs")
+                cmds.focus(tabs.child("tab-grid").child(path).child("tab"))
+            }
         }
         .Close => request_tab_close(mut a)
         .DiscardTab { path, prompt } => discard_tab(mut a, path, prompt)

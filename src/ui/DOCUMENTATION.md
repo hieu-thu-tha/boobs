@@ -11,7 +11,8 @@ Keep divider previews out of preferences until release. A resize, navigation
 toggle, collapse or expansion cancels a drag. The Sessions button and
 Cmd/Ctrl+B restore navigation when expansion has hidden it. When files
 occupy more than two tab rows, keep the selected row visible and scroll
-the other rows below it. Hiding Files cancels editor preedit only.
+the other rows below it. Transfer keyboard focus to the selected tab when
+it moves out of the scroll area. Hiding Files cancels editor preedit only.
 
 Tab actions identify a file by path. Bind Discard, Overwrite and Reload
 to the file and prompt number shown when the action was created.
