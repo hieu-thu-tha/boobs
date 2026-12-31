@@ -7,9 +7,11 @@ namespace boobs
     passed: bool = false
 }
 
-fn capture(host: u64, path: str) needs { ui.WindowHost } {
+fn capture(host: u64, path: str) -> bool
+    needs { ui.WindowHost }
+{
     let filename = ui.engine.shell_bytes(path)
-    let _ = ui.WindowHost.screenshot(host, filename.view_of())
+    ui.WindowHost.screenshot(host, filename.view_of()) == 1
 }
 
 fn hello(t: boobs.sync.Session) -> bool {
@@ -19,13 +21,26 @@ fn hello(t: boobs.sync.Session) -> bool {
     false
 }
 
-fn check_frame(mut a: App, mut p: NativeCheck) -> bool needs { ui.WindowHost, std.sys.Stdio, ui.desktop.Host } {
+fn check_frame(mut a: App, mut p: NativeCheck) -> bool
+    needs { ui.WindowHost, std.sys.Stdio, ui.desktop.Host }
+{
     let c = ui.Cmds.new<Msg>()
     if a.ticks > 900 || !a.agent.error.is_empty() {
         std.sys.Stdio.eprintln("Native check failed at stage ${p.step}")
         return true
     }
     if a.gaze.valid { p.replay = true }
+    // On macOS the drawable can change before the old shell notification
+    // arrives. Give the corrected layout another full turn before capturing.
+    if p.step == 4 || p.step == 6 {
+        let w: f32 = if p.step == 4 { 1160.0 } else { 1270.0 }
+        let h: f32 = if p.step == 4 { 740.0 } else { 800.0 }
+        if a.window.w != w || a.window.h != h {
+            update(mut a, .Resize(ui.WindowInfo { w, h, ..a.window }), mut c)
+            p.at = a.ticks
+            return false
+        }
+    }
     match p.step {
         0 if a.agent.online && !a.tabs.is_empty() => {
             boobs.sync.request(mut a.agent, .Create, opencode.SessionId {}, "Alpha")
@@ -47,9 +62,6 @@ fn check_frame(mut a: App, mut p: NativeCheck) -> bool needs { ui.WindowHost, st
         3 if hello(a.agent.sessions[0]) && hello(a.agent.sessions[1]) => {
             std.sys.Stdio.eprintln("PASS  Alpha and Beta both received output")
             ui.WindowHost.set_logical_size(a.host, 1160, 740)
-            // A programmatic resize on macOS 0.0.28 changes the drawable
-            // without sending Shell.on_change. Deliver the matching input.
-            update(mut a, .Resize(ui.WindowInfo { w: 1160.0, h: 740.0, ..a.window }), mut c)
             let e = ui.InputEvent { kind: .Text { text: "// Edited while streaming\n" }, x: 0.0, y: 0.0,
                 rect: ui.Rect { x: 0.0, y: 0.0, w: 500.0, h: 500.0 }, mods: ui.Mods {}, time_ns: 1000000 }
             update(mut a, .Edit(move e), mut c)
@@ -59,7 +71,10 @@ fn check_frame(mut a: App, mut p: NativeCheck) -> bool needs { ui.WindowHost, st
         }
         4 if a.ticks >= p.at + 12 => {
             std.sys.Stdio.eprintln("Window after resize: ${a.window.w} x ${a.window.h} pt")
-            capture(a.host, "evidence/streaming.png")
+            if !capture(a.host, "evidence/streaming.png") {
+                std.sys.Stdio.eprintln("Could not capture the streaming window.")
+                return true
+            }
             let id = a.agent.sessions[0].id.clone()
             update(mut a, .Stop(move id), mut c)
             p.step = 5
@@ -69,14 +84,16 @@ fn check_frame(mut a: App, mut p: NativeCheck) -> bool needs { ui.WindowHost, st
             std.sys.Stdio.eprintln("PASS  Alpha interrupted, Beta completed, replay and Git diff received")
             gaze_command(mut a, .Off)
             ui.WindowHost.set_logical_size(a.host, 1270, 800)
-            update(mut a, .Resize(ui.WindowInfo { w: 1270.0, h: 800.0, ..a.window }), mut c)
             update(mut a, .ToggleDiff, mut c)
             update(mut a, .Session(0), mut c)
             p.at = a.ticks
             p.step = 6
         }
         6 if a.ticks >= p.at + 5 => {
-            capture(a.host, "evidence/public.png")
+            if !capture(a.host, "evidence/public.png") {
+                std.sys.Stdio.eprintln("Could not capture the Public window.")
+                return true
+            }
             let local = a.agent.connection.clone()
             boobs.sync.attach(mut a.agent, local.base, local.password)
             p.step = 7
