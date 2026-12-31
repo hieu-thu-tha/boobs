@@ -17,6 +17,11 @@ encoding and gaze status before shortening file notices or connection errors.
 **Details** shows both full messages in a scrollable area without dismissing
 either one. Activate a message in the status bar to dismiss that message.
 
+The [conversation](conversation.blood) and [panels](panels.blood) emit
+[session actions](session_actions.blood) bound to their session and generation.
+Keep the submitted answer read-only until a matching result arrives, even
+when reopening the same project. A failure restores editing for explicit retry.
+
 Verify empty, disconnected, paired, conflict and dirty-close layouts. Use
 the [desktop checks](../../.agents/skills/desktop-shell/SKILL.md).
 The [native design guide](../../DESIGN.md) defines Bloodline and the approved

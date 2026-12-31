@@ -1,0 +1,118 @@
+namespace boobs
+
+@derive(Eq)
+struct SessionTarget {
+    id: opencode.SessionId
+    generation: u64
+}
+
+struct RequestTarget {
+    session: SessionTarget
+    rid: str
+}
+
+@derive(Copy, Eq)
+enum ReplyStatus { Editing, Sending { generation: u64, action: opencode.Action }, Failed, Resolved }
+
+struct RequestView {
+    answer: str = ""
+    status: ReplyStatus = .Editing
+}
+
+fn current_session(a: App, target: SessionTarget) -> bool {
+    let i = a.agent.selected
+    target.generation == a.agent.connection.generation &&
+        i < a.agent.sessions.len() && a.agent.sessions[i].id == target.id
+}
+
+fn cancel_rename(mut a: App) {
+    if a.panel != .Rename { return }
+    a.panel = .None
+    a.rename_target = .None
+    a.rename_invalid = false
+    a.value = ""
+}
+
+fn clear_session_surfaces(mut a: App) {
+    a.request_views.clear()
+    a.rename_target = .None
+    a.rename_invalid = false
+}
+
+fn attach_session_surface(mut a: App, url: str, password: str) {
+    clear_session_surfaces(mut a)
+    boobs.sync.attach(mut a.agent, url, password)
+    a.panel = .None
+}
+
+fn select_session_surface(mut a: App, ix: u64) {
+    if ix >= a.agent.sessions.len() { return }
+    if ix != a.agent.selected { cancel_rename(mut a) }
+    boobs.sync.select_session(mut a.agent, ix)
+}
+
+fn rename_session(mut a: App, target: SessionTarget) {
+    if a.panel != .Rename || a.rename_target != .Some(target.clone()) || !current_session(a, target) { return }
+    let name = a.value.trim()
+    if name.is_empty() {
+        a.rename_invalid = true
+        return
+    }
+    boobs.sync.request(mut a.agent, .Rename, target.id, name)
+    if a.agent.online { cancel_rename(mut a) }
+}
+
+fn set_session_archived(mut a: App, target: SessionTarget, archived: bool) {
+    if !current_session(a, target) || a.agent.sessions[a.agent.selected].archived == archived { return }
+    boobs.sync.request(mut a.agent, if archived { .Archive } else { .Restore }, target.id)
+    if a.agent.online { cancel_rename(mut a) }
+}
+
+fn request_key(target: RequestTarget) -> (str, str) { (target.session.id.value.clone(), target.rid.clone()) }
+
+fn visible_request(a: App, tab: boobs.sync.Session) -> Option<opencode.Event> {
+    for p in tab.pending {
+        let key = (tab.id.value.clone(), p.request_id.clone())
+        if a.request_views.get_view(key) is .Some(viewed) && viewed.status == .Resolved { continue }
+        return .Some(p.clone())
+    }
+    .None
+}
+
+fn current_request(a: App, target: RequestTarget, action: opencode.Action) -> bool {
+    if !current_session(a, target.session) { return false }
+    let .Some(pending) = visible_request(a, a.agent.sessions[a.agent.selected]) else { return false }
+    if pending.request_id != target.rid { return false }
+    if pending.kind == .Form { return action == .Answer }
+    pending.kind == .Permission && (action == .Allow || action == .Reject)
+}
+
+fn reply_sending(status: ReplyStatus, current: u64) -> bool {
+    status is .Sending { generation, .. } && generation == current
+}
+
+fn submit_request_reply(mut a: App, target: RequestTarget, action: opencode.Action) {
+    if !a.agent.online || !current_request(a, target, action) { return }
+    let key = request_key(target)
+    let draft = a.request_views.lookup(key) ?? RequestView {}
+    if reply_sending(draft.status, target.session.generation) { return }
+    boobs.sync.request(mut a.agent, action, target.session.id, if action == .Answer { draft.answer } else { "" }, target.rid)
+    a.request_views.insert(move key, RequestView {
+        answer: draft.answer.clone(), status: .Sending { generation: target.session.generation, action }
+    })
+}
+
+fn receive_session_for_view(mut a: App, e: opencode.Event, jitter: u64) {
+    let current = e.generation == a.agent.connection.generation
+    if current && (e.kind == .Reply || e.kind == .Error) && (e.action is .Answer | .Allow | .Reject) {
+        let key = (e.session.value.clone(), e.request_id.clone())
+        if a.request_views.lookup(key) is .Some(draft) &&
+            draft.status is .Sending { generation, action } && generation == e.generation && action == e.action {
+            // Keep a resolved marker so a late list/event cannot re-enable this reply.
+            a.request_views.insert(move key, if e.kind == .Reply { RequestView { status: .Resolved } }
+                else { RequestView { answer: draft.answer.clone(), status: .Failed } })
+        }
+    }
+    boobs.sync.receive(mut a.agent, e, jitter)
+    if current && a.rename_target is .Some(target) && !current_session(a, target) { cancel_rename(mut a) }
+}
