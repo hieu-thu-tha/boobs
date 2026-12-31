@@ -13,9 +13,7 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
                 let brand = v.style(ui.Style { bg: .Some(color(0xdc1f3a)), radius: 2.0 })
                 v.rect("mark", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: brand })
                 heading(mut v, "brand", "BOOBS")
-                action(mut v, "rail", "Sessions", if split.sidebar == 0.0 && a.editor_expanded && a.prefs.rail {
-                    .ExpandEditor
-                } else { .Rail }, TEXT, .Hug, if split.sidebar > 0.0 { .Selected } else { .Neutral })
+                action(mut v, "rail", "Sessions", .Rail, TEXT, .Hug, if split.sidebar > 0.0 { .Selected } else { .Neutral })
                 let project = if a.prefs.root.is_empty() { "Open project…" }
                     else { short_label(mut v, filename(a.prefs.root), w * 0.24) }
                 action(mut v, "folder", project, .Show(.Project))

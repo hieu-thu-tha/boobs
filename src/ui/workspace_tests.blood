@@ -152,6 +152,134 @@ test "split drag persists on release and cancels back to the previous width" {
     }
 }
 
+test "interrupting the divider drag cannot save its preview or commit a stale release" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let root = ui.key("surface").child("root")
+        let work = root.child("workspace")
+        for interrupt in ["sessions", "expand", "hide", "resize"] {
+            let a = layout_fixture()
+            let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+            defer scene.close()
+            let host = ui.FakeShell {}
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+            let .Some(rect) = scene.rect_of(work.child("split")) else { assert false; return }
+            let x = rect.x + 2.0
+            let y = rect.y + 40.0
+            let stop: ui.Input = match interrupt {
+                "sessions" => .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }
+                "expand" => .Activate { id: work.child("center").child("context-heading").child("expand") }
+                "hide" => .Activate { id: work.child("context-rail").child("hide") }
+                _ => .Resize { width: 920.0, height: 620.0 }
+            }
+            for e in [ui.Input.Down { x, y }, .Move { x: x - 45.0, y }, stop, .Up { x: x - 45.0, y }, .Cancel] {
+                if e is .Resize { width, height } {
+                    let c = ui.Cmds.new<Msg>()
+                    update(mut a, .Resize(ui.WindowInfo { w: width, h: height }), mut c)
+                } else {
+                    scene.input_with(mut a, e, workspace_scene, { mut state, move msg, move c =>
+                        update(mut state, move msg, mut c)
+                        move c
+                    })
+                }
+                if e is .Move { .. } { assert split_layout(a, a.window.w).context == 465.0 && a.work.is_empty() }
+            }
+            assert a.context_drag.is_none()
+            assert a.prefs.pane == 420 && a.work.len() == if interrupt == "sessions" { 1u64 } else { 0u64 }
+            if interrupt == "sessions" {
+                assert !a.prefs.rail && a.work[0].action == .Preferences && a.work[0].prefs.pane == 420
+            } else if interrupt == "expand" { assert a.editor_expanded }
+            else if interrupt == "hide" { assert !a.context_open }
+        }
+    }
+}
+
+test "Sessions reveals navigation from minimum expanded mode by toolbar or shortcut" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let root = ui.key("surface").child("root")
+        let rail = root.child("workspace").child("rail")
+        for preferred in [true, false] {
+            for e in [ui.Input.Activate { id: root.child("toolbar").child("rail") },
+                .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } },
+                .Key { key: .Char { ch: 'b' }, mods: ui.Mods { ctrl: true } }] {
+                let a = layout_fixture()
+                a.window = ui.WindowInfo { w: 920.0, h: 620.0 }
+                a.prefs.rail = preferred
+                a.editor_expanded = true
+                let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+                defer scene.close()
+                let host = ui.FakeShell {}
+                let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+                assert scene.rect_of(rail).is_none()
+                for visible in [true, false] {
+                    scene.input_with(mut a, e, workspace_scene, { mut state, move msg, move c =>
+                        update(mut state, move msg, mut c)
+                        move c
+                    })
+                    let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+                    assert scene.rect_of(rail).is_some() == visible && a.prefs.rail == visible
+                    assert !a.editor_expanded && a.prefs.pane == 420
+                }
+            }
+        }
+    }
+}
+
+test "opening a fifth file keeps its tab fully inside the minimum viewport" {
+    let a = layout_fixture()
+    a.window = ui.WindowInfo { w: 920.0, h: 620.0 }
+    let path = "/review/five.blood"
+    for p in ["/review/three.blood", "/review/four.blood", path.clone()] {
+        result(mut a, boobs.workspace.Event { action: .Read, path: p.clone(), text: "read result" })
+    }
+    assert a.tabs[a.tab].path == path
+    let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+    defer scene.close()
+    let host = ui.FakeShell {}
+    let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+    let tabs = ui.key("surface").child("root").child("workspace").child("center").child("tabs")
+    let .Some(viewport) = scene.rect_of(tabs) else { assert false; return }
+    let .Some(active) = scene.rect_of(tabs.child("tab-grid").child(path).child("tab")) else { assert false; return }
+    assert active.y >= viewport.y && active.y + active.h <= viewport.y + viewport.h
+}
+
+test "removing the editor cancels its preedit without touching committed text or composer" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let work = ui.key("surface").child("root").child("workspace")
+        let rail = work.child("context-rail")
+        for control in ["hide", "changes"] {
+            let a = layout_fixture()
+            let scene = ui.Scene.open<Msg>(512, a.window.w, a.window.h)
+            defer scene.close()
+            let host = ui.FakeShell {}
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+            let c = ui.Cmds.new<Msg>()
+            let ime = ui.InputEvent { kind: .Composing { text: "đang", caret: 0 }, x: 0.0, y: 0.0,
+                rect: ui.Rect.new(0.0, 0.0, 0.0, 0.0), mods: ui.Mods {}, time_ns: 1 }
+            update(mut a, .Compose(ime), mut c)
+            let editor = work.child("center").child(a.tabs[0].path)
+            for e in [ui.Input.Focus { id: editor }, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } },
+                .Preedit { text: "chưa" }, .Activate { id: rail.child(control) }, .Activate { id: rail.child("files") },
+                .Focus { id: editor }, .Commit { text: "replacement" }] {
+                scene.input_with(mut a, e, workspace_scene, { mut state, move msg, move c =>
+                    update(mut state, move msg, mut c)
+                    move c
+                })
+                if e is .Preedit { .. } { assert boobs.editor.composing(a.tabs[0]) && boobs.editor.composing(a.composer) }
+                if e is .Activate { .. } {
+                    let _ = scene.step_with(a, mut host, ui.OutlineText {}, workspace_scene)
+                }
+                if (e is .Activate { id }) && id == rail.child(control) {
+                    assert !a.context_open || a.context == .Changes
+                    if control == "hide" { assert scene.focused() == rail.child("files") }
+                    assert !boobs.editor.composing(a.tabs[0]) && boobs.editor.composing(a.composer)
+                    assert boobs.editor.contents(a.tabs[0]) == "first\n" && a.agent.sessions[0].draft == "Draft stays"
+                }
+            }
+            assert boobs.editor.contents(a.tabs[0]) == "replacement"
+        }
+    }
+}
+
 test "closing the last expanded file restores the width controls" {
     provide { ui.WindowHost, ui.desktop.Host.Memory } {
         let a = App { prefs: boobs.settings.Preferences {} }

@@ -101,20 +101,34 @@ fn file_tabs(a: App, mut v: ui.View<Msg>, width: f32) {
     let slot_width = (width - 12.0) / slots.to_f32()
     let rows = (a.tabs.len() + slots - 1) / slots
     let tracks = Vec.filled<ui.GridTrack>(slots, .Fixed(slot_width))
-    v.scroll("tabs", ui.Box { style: st, h: .Fixed(if rows > 1 { 60.0 } else { 30.0 }), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-        v.grid("tab-grid", ui.Box {}, tracks) { mut v =>
-            for i in 0..a.tabs.len() {
-                let doc = a.tabs[i]
-                let mark = if boobs.editor.dirty(doc) { " •" } else { "" }
-                let label = short_label(mut v, filename(doc.path), slot_width - 32.0)
-                v.col(doc.path, ui.Box {}) { mut v =>
-                    let line = back(mut v, if i == a.tab { FOCUS } else { SIDEBAR })
-                    v.rect("indicator", ui.Box { h: .Fixed(2.0), style: line })
-                    action(mut v, "tab", "$label$mark", .Tab(doc.path.clone()), if i == a.tab { TEXT } else { MUTED },
-                        .Fill, if i == a.tab { .Tab } else { .Neutral })
+    v.col("tabs", ui.Box { style: st, h: .Fixed(if rows > 1 { 60.0 } else { 30.0 }), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        // Keep the active row outside the scroll viewport so reflow cannot hide it.
+        let first = if rows > 2 { a.tab / slots * slots } else { 0 }
+        let last = if rows > 2 { std.num.min(first + slots, a.tabs.len()) } else { a.tabs.len() }
+        v.grid("tab-grid", ui.Box { h: .Fixed(if rows == 2 { 60.0 } else { 30.0 }) }, tracks) { mut v =>
+            for i in first..last { file_tab(a, mut v, i, slot_width) }
+        }
+        if rows > 2 {
+            v.scroll("other-tabs", ui.Box { h: .Fixed(30.0) }) { mut v =>
+                v.grid("grid", ui.Box {}, tracks) { mut v =>
+                    for i in 0..a.tabs.len() {
+                        if i < first || i >= last { file_tab(a, mut v, i, slot_width) }
+                    }
                 }
             }
         }
+    }
+}
+
+fn file_tab(a: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let doc = a.tabs[i]
+    let mark = if boobs.editor.dirty(doc) { " •" } else { "" }
+    let label = short_label(mut v, filename(doc.path), width - 32.0)
+    v.col(doc.path, ui.Box {}) { mut v =>
+        let line = back(mut v, if i == a.tab { FOCUS } else { SIDEBAR })
+        v.rect("indicator", ui.Box { h: .Fixed(2.0), style: line })
+        action(mut v, "tab", "$label$mark", .Tab(doc.path.clone()), if i == a.tab { TEXT } else { MUTED },
+            .Fill, if i == a.tab { .Tab } else { .Neutral })
     }
 }
 

@@ -6,6 +6,13 @@ on the right. It emits `Msg` values to [the action handler](../app/DOCUMENTATION
 Keys belong to persistent objects, not incoming deltas. Pairing credentials
 go directly from clipboard to the action handler, never into a label or the
 settings file.
+
+Keep divider previews out of preferences until release. A resize, navigation
+toggle, collapse or expansion cancels a drag. The Sessions button and
+Cmd/Ctrl+B restore navigation when expansion has hidden it. When files
+occupy more than two tab rows, keep the selected row visible and scroll
+the other rows below it. Hiding Files cancels editor preedit only.
+
 Tab actions identify a file by path. Bind Discard, Overwrite and Reload
 to the file and prompt number shown when the action was created.
 Use separate ticketed keys for tab and quit confirmations: an old press

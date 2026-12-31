@@ -228,6 +228,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Exit(prompt) => if a.panel == .Quit && a.close_prompt == prompt { request_quit(mut a, mut cmds, true) }
         .Quit => request_quit(mut a, mut cmds, false)
         .Resize(info) => {
+            if a.window.w != info.w || a.window.h != info.h || !info.focused { a.context_drag = .None }
             if a.gaze.live && (a.window.w != info.w || a.window.h != info.h || a.window.scale != info.scale) {
                 gaze_command(mut a, .Calibrate)
             }
@@ -273,7 +274,15 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let url = a.url.clone()
             attach_session_surface(mut a, url, password)
         }
-        .Rail => { a.prefs.rail = !a.prefs.rail; persist(mut a) }
+        .Rail => {
+            a.context_drag = .None
+            let reveal = split_layout(a, a.window.w).sidebar == 0.0
+            if reveal && a.editor_expanded { a.editor_expanded = false }
+            if a.prefs.rail != reveal {
+                a.prefs.rail = reveal
+                persist(mut a)
+            }
+        }
         .Narrow => set_context_width(mut a, split_layout(a, a.window.w).context - 32.0)
         .Wide => set_context_width(mut a, split_layout(a, a.window.w).context + 32.0)
         .ResizeContext(e) => resize_context(mut a, e)
@@ -282,6 +291,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .ToggleDiff => show_context(mut a, if a.context == .Changes { .Files } else { .Changes })
         .Context(surface) => show_context(mut a, surface)
         .CollapseContext => {
+            blur_file(mut a)
             let focus = ui.key("surface").child("root").child("workspace").child("context-rail")
             cmds.focus(focus.child(if a.context == .Files { "files" } else { "changes" }))
             a.context_open = false
@@ -289,6 +299,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             a.context_drag = .None
         }
         .ExpandEditor => if has_tab {
+            a.context_drag = .None
             show_context(mut a, .Files)
             a.editor_expanded = !a.editor_expanded
         }
