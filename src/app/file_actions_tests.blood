@@ -423,8 +423,8 @@ test "window tab close and panel discard dispatch different actions" {
         let host = ui.FakeShell {}
         let root = ui.key("surface").child("root")
         let close = root.child("workspace").child("center").child("tabs").child("close")
-        let discard = root.child("panel").child("discard")
-        for id in [close, close, discard] {
+        for step in 0..3u64 {
+            let id = if step < 2 { close } else { root.child("panel").child("discard-${a.close_prompt}") }
             let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
             scene.input_with(mut a, .Activate { id }, { a, mut v => draw(.Main, a, mut v) }) {
                 mut a, move msg, move c =>
@@ -440,5 +440,49 @@ test "window tab close and panel discard dispatch different actions" {
         update(mut a, .Close, mut cmds)
         update(mut a, move old, mut cmds)
         assert a.tabs.len() == 1 && a.panel == .Close && boobs.editor.contents(a.tabs[0]) == "retained new"
+    }
+}
+
+test "a stale Discard activation cannot close another tab or confirm Quit" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let a = App { prefs: boobs.settings.Preferences {} }
+        a.tabs = [boobs.editor.open_file("alpha", ""), boobs.editor.open_file("beta", "")]
+        let cmds = ui.Cmds.new<Msg>()
+        let scene = ui.Scene.open<Msg>(512, 1270.0, 800.0)
+        defer scene.close()
+        let host = ui.FakeShell {}
+        let panel = ui.key("surface").child("root").child("panel")
+        let old = panel
+        for path in ["alpha", "beta", ""] {
+            if path.is_empty() { update(mut a, .Quit, mut cmds) }
+            else {
+                update(mut a, .Tab(path.clone()), mut cmds)
+                type_text(mut a, "draft", mut cmds)
+                update(mut a, .Close, mut cmds)
+            }
+            scene.invalidate()
+            let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
+            let prefix = if path.is_empty() { "quit" } else { "discard" }
+            let live = panel.child("$prefix-${a.close_prompt}")
+            assert scene.rect_of(live).is_some()
+            if path != "alpha" {
+                assert scene.rect_of(old).is_none()
+                scene.input_with(mut a, .Activate { id: old }, { a, mut v => draw(.Main, a, mut v) }) {
+                    mut a, move msg, move c =>
+                        update(mut a, move msg, mut c)
+                    assert c.is_empty()
+                    c
+                }
+                assert a.tabs.len() == 2
+            }
+            old = live
+        }
+        let stale = Msg.Exit(a.close_prompt)
+        update(mut a, .Show(.None), mut cmds)
+        update(mut a, .Quit, mut cmds)
+        update(mut a, move stale, mut cmds)
+        assert a.panel == .Quit && cmds.is_empty()
+        update(mut a, .Exit(a.close_prompt), mut cmds)
+        assert cmds.pop() is .Some(.Quit)
     }
 }

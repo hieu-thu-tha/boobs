@@ -93,6 +93,7 @@ priv fn file_edited(mut a: App) {
     let path = a.tabs[a.tab].path
     let _ = a.reloads.remove(path)
     if a.panel == .Conflict && a.conflict_path == path { a.conflict_prompt += 1 }
+    if a.panel == .Quit || (a.panel == .Close && a.close_path == path) { a.close_prompt += 1 }
 }
 
 priv fn settle_save(mut a: App, e: boobs.workspace.Event) {
@@ -129,6 +130,7 @@ priv fn request_quit(mut a: App, mut cmds: ui.Cmds<Msg>, discard: bool) {
         a.notice = SAVING_NOTICE
         a.panel = .None
     } else if !discard && unsaved(a) {
+        if a.panel != .Quit { a.close_prompt += 1 }
         a.panel = .Quit
     } else {
         cmds.quit()

@@ -257,13 +257,14 @@ fn panel(a: App, mut v: ui.View<Msg>) {
                 space(mut v)
             }
             .Close => {
+                let prompt = a.close_prompt
                 text(mut v, "warning", "Discard unsaved edits to ${filename(a.close_path)}?", RED)
-                action(mut v, "discard", "Discard", .DiscardTab { path: a.close_path.clone(), prompt: a.close_prompt }, RED)
+                action(mut v, "discard-$prompt", "Discard", .DiscardTab { path: a.close_path.clone(), prompt }, RED)
                 space(mut v)
             }
             .Quit => {
                 text(mut v, "warning", "Discard unsaved edits?", RED)
-                action(mut v, "discard", "Discard", .Exit, RED)
+                action(mut v, "quit-${a.close_prompt}", "Discard", .Exit(a.close_prompt), RED)
                 space(mut v)
             }
             .Conflict => {

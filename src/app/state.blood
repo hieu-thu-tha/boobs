@@ -3,7 +3,7 @@ namespace boobs
 @derive(Copy, Eq) enum Window { Main }
 @derive(Copy, Eq) enum Panel { None, Project, Connection, New, Rename, Find, Gaze, Quit, Conflict, Close }
 enum Msg {
-    Tick, Quit, Exit, Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
+    Tick, Quit, Exit(u64), Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
     Value(str), Url(str), Pair, Password, ToggleDiff, Refresh, Folder(str), File(str),
     Tab(str), Close, DiscardTab { path: str, prompt: u64 }, Save,
     Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
@@ -55,7 +55,7 @@ fn unsaved(a: App) -> bool {
     false
 }
 
-fn filename(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+fn filename(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
 
 fn reconcile_composer(mut a: App) {
     let i = a.agent.selected
@@ -199,7 +199,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 if a.agent.retry == 0 { a.agent.subscribe = true }
             }
         }
-        .Exit => if a.panel == .Quit { request_quit(mut a, mut cmds, true) }
+        .Exit(prompt) => if a.panel == .Quit && a.close_prompt == prompt { request_quit(mut a, mut cmds, true) }
         .Quit => request_quit(mut a, mut cmds, false)
         .Resize(info) => {
             if a.gaze.live && (a.window.w != info.w || a.window.h != info.h || a.window.scale != info.scale) {
