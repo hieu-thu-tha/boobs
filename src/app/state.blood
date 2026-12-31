@@ -5,7 +5,8 @@ namespace boobs
 enum Msg {
     Tick, Quit, Exit, Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
     Value(str), Url(str), Pair, Password, ToggleDiff, Refresh, Folder(str), File(str),
-    Tab(u64), Close, Save, Overwrite, Reload, Edit(ui.InputEvent), Undo, Redo, Find,
+    Tab(str), Close, DiscardTab { path: str, prompt: u64 }, Save,
+    Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
     Search(str), Session(u64), Create, Rename, Archive, Archived, More, Earlier,
     Compose(ui.InputEvent), Send, Stop(opencode.SessionId), Copy(str), Model, Narrow, Wide, Larger, Smaller,
     Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera, Dismiss
@@ -35,6 +36,13 @@ struct App {
     git: Vec<str> = []
     branch: str = ""
     conflict_path: str = ""
+    conflict_text: str = ""
+    conflict_prompt: u64 = 0
+    reloads: Map<str, u64> = Map.new()
+    saving: Set<str> = Set.new()
+    close_after_save: CloseIntent = .None
+    close_path: str = ""
+    close_prompt: u64 = 0
     work: Vec<boobs.workspace.Request> = []
     gaze: boobs.gaze.State = boobs.gaze.State {}
     camera: Vec<boobs.gaze.Command> = []
@@ -72,6 +80,10 @@ fn persist(mut a: App) {
 }
 
 fn open_project(mut a: App, path: str) {
+    if !a.saving.is_empty() {
+        a.notice = "Wait for pending saves before changing projects."
+        return
+    }
     if unsaved(a) { a.notice = "Save or close edited files before changing projects."; return }
     if !std.path.OsPath.from_str(path).is_absolute() { a.notice = "Enter an absolute folder path."; return }
     let root = std.path.normalize(path)
@@ -86,22 +98,16 @@ fn open_project(mut a: App, path: str) {
     a.tab = 0
     a.diff = false
     a.panel = .None
+    clear_conflict(mut a)
+    a.reloads.clear()
+    a.close_after_save = .None
+    a.close_path = ""
     a.notice = ""
     a.search = ""
     a.archived = false
     boobs.sync.project(mut a.agent, root)
     disk(mut a, .List, root)
     disk(mut a, .Diff)
-}
-
-fn save(mut a: App, force: bool) {
-    if a.tab >= a.tabs.len() { return }
-    let doc = a.tabs[a.tab]
-    if force && doc.path != a.conflict_path { return }
-    a.work.push(boobs.workspace.Request { action: .Save, generation: a.revision,
-        root: a.prefs.root.clone(), path: doc.path.clone(), text: boobs.editor.contents(doc),
-        original: doc.original.clone(), force })
-    a.panel = .None
 }
 
 fn file_index(a: App, path: str) -> Option<u64> {
@@ -111,12 +117,13 @@ fn file_index(a: App, path: str) -> Option<u64> {
 
 fn result(mut a: App, e: boobs.workspace.Event) {
     if e.generation != a.revision { return }
-    if e.conflict {
-        if file_index(a, e.path) is .Some(i) {
-            a.tab = i
-            a.conflict_path = e.path.clone()
-            a.panel = .Conflict
-        }
+    if e.action == .Read && e.reload is .Some(prompt) {
+        settle_reload(mut a, e, prompt)
+        return
+    }
+    if e.action == .Save {
+        settle_save(mut a, e)
+        if e.error.is_empty() && !e.conflict { disk(mut a, .Diff) }
         return
     }
     if !e.error.is_empty() {
@@ -140,22 +147,17 @@ fn result(mut a: App, e: boobs.workspace.Event) {
         .Read => {
             let doc = boobs.editor.open_file(e.path, e.text)
             if file_index(a, e.path) is .Some(i) {
-                if boobs.editor.dirty(a.tabs[i]) && a.conflict_path != e.path { return }
+                if a.saving.contains(e.path) || a.reloads.contains(e.path) || boobs.editor.dirty(a.tabs[i]) { return }
+                if a.panel == .Conflict && a.conflict_path == e.path { dismiss_conflict(mut a) }
                 a.tabs[i] = move doc
-                a.tab = i
+                select_file_tab(mut a, i)
             } else {
-                a.tab = a.tabs.len()
                 a.tabs.push(move doc)
+                select_file_tab(mut a, a.tabs.len() - 1)
             }
-            a.conflict_path = ""
             a.diff = false
         }
-        .Save => {
-            if file_index(a, e.path) is .Some(i) { boobs.editor.saved(mut a.tabs[i], e.text) }
-            a.conflict_path = ""
-            a.notice = "Saved ${filename(e.path)}"
-            disk(mut a, .Diff)
-        }
+        .Save => ()
         .Diff => { a.branch = e.branch.clone(); a.patch = e.text.lines(); a.git = e.status.lines() }
         .Preferences => ()
     }
@@ -173,27 +175,32 @@ fn gaze_command(mut a: App, action: boobs.gaze.Action) {
     })
 }
 
-fn clipboard(host: u64) -> str needs { ui.WindowHost } {
+fn clipboard(host: u64) -> str
+    needs { ui.WindowHost }
+{
     let bytes = Vec.filled<u8>(4096, 0)
     let n = ui.WindowHost.clipboard_read(host, mut bytes.items.slice_mut(0, bytes.len()))
     if n == 0 || n >= 4096 { return "" }
     std.text.from_utf8_slice(bytes[0..n]) ?? ""
 }
 
-fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host } {
+fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { ui.WindowHost, ui.desktop.Host }
+{
     let has_tab = a.tab < a.tabs.len()
     let i = a.agent.selected
     let selected = i < a.agent.sessions.len()
     match move msg {
         .Tick => {
             a.ticks += 1
+            continue_close(mut a, mut cmds)
             if a.agent.retry > 0 {
                 a.agent.retry -= 1
                 if a.agent.retry == 0 { a.agent.subscribe = true }
             }
         }
-        .Exit => cmds.quit()
-        .Quit => if unsaved(a) { a.panel = .Quit } else { cmds.quit() }
+        .Exit => if a.panel == .Quit { request_quit(mut a, mut cmds, true) }
+        .Quit => request_quit(mut a, mut cmds, false)
         .Resize(info) => {
             if a.gaze.live && (a.window.w != info.w || a.window.h != info.h || a.window.scale != info.scale) {
                 gaze_command(mut a, .Calibrate)
@@ -201,6 +208,9 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHo
             a.window = info
         }
         .Show(panel) => {
+            a.close_after_save = .None
+            a.close_path = ""
+            clear_conflict(mut a)
             a.panel = panel
             a.value = if panel == .Project { a.prefs.root.clone() }
                 else if panel == .Rename && selected { a.agent.sessions[i].title.clone() }
@@ -243,26 +253,35 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHo
         .Refresh => { let path = a.directory.clone(); disk(mut a, .List, path); disk(mut a, .Diff) }
         .Folder(path) => disk(mut a, .List, path)
         .File(path) => {
-            if file_index(a, path) is .Some(ix) { a.tab = ix; a.diff = false }
-            else { disk(mut a, .Read, path) }
+            if file_index(a, path) is .Some(ix) {
+                select_file_tab(mut a, ix)
+                a.diff = false
+            } else {
+                if a.panel == .Conflict { dismiss_conflict(mut a) }
+                disk(mut a, .Read, path)
+            }
         }
-        .Tab(ix) => { if ix < a.tabs.len() { a.tab = ix; a.diff = false } }
-        .Close => if has_tab {
-            if a.panel != .Close && boobs.editor.dirty(a.tabs[a.tab]) { a.panel = .Close; return }
-            let _ = a.tabs.remove(a.tab) ?? return
-            if a.tab > 0 { a.tab -= 1 }
-            a.panel = .None
+        .Tab(path) => if file_index(a, path) is .Some(ix) {
+            select_file_tab(mut a, ix)
+            a.diff = false
         }
-        .Save => save(mut a, false)
-        .Overwrite => save(mut a, true)
-        .Reload => {
-            let path = a.conflict_path.clone()
-            disk(mut a, .Read, path)
-            a.panel = .None
+        .Close => request_tab_close(mut a)
+        .DiscardTab { path, prompt } => discard_tab(mut a, path, prompt)
+        .Save => save(mut a)
+        .Overwrite { path, prompt } => overwrite_conflict(mut a, path, prompt)
+        .Reload { path, prompt } => reload_conflict(mut a, path, prompt)
+        .Edit(e) => if has_tab {
+            if file_edit_intent(e) { file_edited(mut a) }
+            boobs.editor.input(mut a.tabs[a.tab], e, a.host)
         }
-        .Edit(e) => if has_tab { boobs.editor.input(mut a.tabs[a.tab], e, a.host) }
-        .Undo => if has_tab { boobs.editor.undo(mut a.tabs[a.tab]) }
-        .Redo => if has_tab { boobs.editor.redo(mut a.tabs[a.tab]) }
+        .Undo => if has_tab {
+            file_edited(mut a)
+            boobs.editor.undo(mut a.tabs[a.tab])
+        }
+        .Redo => if has_tab {
+            file_edited(mut a)
+            boobs.editor.redo(mut a.tabs[a.tab])
+        }
         .Find => if has_tab { boobs.editor.find(mut a.tabs[a.tab], a.value) }
         .Search(text) => a.search = move text
         .Session(ix) => { boobs.sync.select_session(mut a.agent, ix); a.value = "" }
@@ -308,7 +327,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHo
             else {
                 for n in 0..a.agent.models.len() {
                     if a.agent.models[n] == a.agent.model && n + 1 < a.agent.models.len() {
-                        next = a.agent.models[n+1].clone()
+                        next = a.agent.models[n + 1].clone()
                     }
                 }
             }

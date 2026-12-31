@@ -19,11 +19,14 @@ priv fn send_agent_requests(
 }
 
 priv fn send_file_jobs(mut app: App, disk_jobs: std.sync.Channel<boobs.workspace.Request>) {
-    let outstanding: Vec<boobs.workspace.Request> = []
+    let sent = 0u64
     for job in app.work {
-        if disk_jobs.try_send(job.clone()).is_err() { outstanding.push(job.clone()) }
+        // A slot may free up during this loop. Do not let a later job take it.
+        if disk_jobs.try_send(job.clone()).is_err() { break }
+        sent += 1
     }
-    app.work = move outstanding
+    if sent == app.work.len() { app.work.clear() }
+    else if sent > 0 { app.work = app.work.slice(sent, app.work.len()) }
 }
 
 priv fn send_camera_commands(mut app: App, gaze_jobs: std.sync.Channel<boobs.gaze.Command>) {

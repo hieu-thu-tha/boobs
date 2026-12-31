@@ -79,28 +79,43 @@ test "subscription retries independently of a single diff refresh" {
     assert app.work.len() == 1 && app.work[0].action == .Diff
 }
 
-test "shutdown joins the disk worker during a pending save" {
+test "shutdown settles queued saves in order with saturated results" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("boobs-close")?
         defer std.r#test.TempDir.close(move temp)?
         let path = temp.join("edit.txt")?
+        let other = temp.join("other.txt")?
         std.sys.write_text(path, "before")?
+        std.sys.write_text(other, "other")?
         let app = App { prefs: boobs.settings.Preferences { root: temp.path() } }
         app.work.push(boobs.workspace.Request {
             root: temp.path(), path: path.clone(), action: .Save, original: "before", text: "after"
         })
-        let jobs = std.sync.Channel.new<boobs.workspace.Request>(1)
+        app.work.push(boobs.workspace.Request {
+            root: temp.path(), path: path.clone(), action: .Save, original: "after", text: "latest"
+        })
+        app.work.push(boobs.workspace.Request {
+            root: temp.path(), path: path.clone(), action: .Save, original: "before", text: "stale"
+        })
+        app.work.push(boobs.workspace.Request {
+            root: temp.path(), path: other.clone(), action: .Save, original: "other", text: "written from backlog"
+        })
+        let jobs = std.sync.Channel.new<boobs.workspace.Request>(2)
         let files = std.sync.Channel.new<boobs.workspace.Event>(1)
         defer std.sync.Channel.release(move jobs)
         defer std.sync.Channel.release(move files)
         send_file_jobs(mut app, jobs)
-        assert jobs.len() == 1
+        assert jobs.len() == 2 && app.work.len() == 2
+        assert files.try_send(boobs.workspace.Event { action: .Diff }).is_ok()
         scope {
             let worker = fork { boobs.workspace.worker(jobs, files) }
-            std.sync.Channel.close(jobs)
-            std.sync.Channel.close(files)
+            let finished = finish_file_jobs(mut app, jobs, files)
             std.tasks.Task.join_ok(move worker)
+            assert !finished
         }
-        assert std.sys.Fs.read_text(path)? == "after"
+        assert std.sys.Fs.read_text(path)? == "latest"
+        assert std.sys.Fs.read_text(other)? == "written from backlog"
+        assert app.work.is_empty() && files.len() == 0
+        assert app.notice == "edit.txt changed on disk."
     }
 }

@@ -1,0 +1,36 @@
+namespace boobs
+
+// Outside the UI loop. Make progress on both bounded channels: a full result
+// queue can keep the worker from making room in the input queue.
+priv fn finish_file_jobs(
+    mut app: App,
+    jobs: std.sync.Channel<boobs.workspace.Request>,
+    files: std.sync.Channel<boobs.workspace.Event>
+) -> bool {
+    let failed = false
+    while !app.work.is_empty() {
+        send_file_jobs(mut app, jobs)
+        if app.work.is_empty() { break }
+        let event = files.recv() ?? {
+            std.sync.Channel.close(jobs)
+            return false
+        }
+        if !settle_shutdown_file(mut app, event) { failed = true }
+    }
+    std.sync.Channel.close(jobs)
+    loop {
+        let event = files.recv() ?? break
+        if !settle_shutdown_file(mut app, event) { failed = true }
+    }
+    !failed && app.saving.is_empty() && jobs.len() == 0
+}
+
+priv fn settle_shutdown_file(mut app: App, event: boobs.workspace.Event) -> bool {
+    // No follow-up reads or Git refreshes after the window has closed.
+    if event.action == .Save {
+        if event.generation == app.revision { settle_save(mut app, event) }
+        return event.error.is_empty() && !event.conflict
+    }
+    if event.action == .Preferences { return event.error.is_empty() }
+    true
+}
