@@ -1,0 +1,90 @@
+namespace boobs
+
+// OpenChamber's fit/expand policy adapted to the native left/chat/right row.
+// See DOCUMENTATION.md and OPENCHAMBER-LICENSE for provenance.
+const SESSIONS_WIDTH: f32 = 222.0
+const CONTEXT_RAIL_WIDTH: f32 = 84.0
+const CONTEXT_HANDLE_WIDTH: f32 = 6.0
+const CONTEXT_MIN: f32 = 280.0
+const CHAT_MIN: f32 = 380.0
+const CHAT_EXPANDED: f32 = 336.0
+const CONTEXT_EDGES: f32 = CONTEXT_RAIL_WIDTH + CONTEXT_HANDLE_WIDTH + 3.0
+
+@derive(Copy)
+struct WorkspaceSplit {
+    sidebar: f32 = 0.0
+    chat: f32
+    context: f32 = 0.0
+}
+
+fn split_layout(a: App, width: f32) -> WorkspaceSplit {
+    let side = if a.prefs.rail { SESSIONS_WIDTH + 1.0 } else { 0.0 }
+    if !a.context_open {
+        return WorkspaceSplit { sidebar: if side > 0.0 { side - 1.0 } else { 0.0 },
+            chat: width - side - CONTEXT_RAIL_WIDTH - 1.0 }
+    }
+    let usable = width - CONTEXT_EDGES
+    if a.editor_expanded && a.tab < a.tabs.len() {
+        let left = if usable - side - CHAT_EXPANDED >= 480.0 { side } else { 0.0 }
+        return WorkspaceSplit { sidebar: if left > 0.0 { left - 1.0 } else { 0.0 },
+            chat: CHAT_EXPANDED, context: usable - left - CHAT_EXPANDED }
+    }
+    // Shrink the context to its minimum, then reclaim secondary sidebar space.
+    let left = std.num.min(side, std.num.max(0.0, usable - CHAT_MIN - CONTEXT_MIN))
+    let available = usable - left - CHAT_MIN
+    let context = std.f32.clamp(a.prefs.pane.to_f32(), CONTEXT_MIN, std.num.max(CONTEXT_MIN, available))
+    WorkspaceSplit { sidebar: if left > 1.0 { left - 1.0 } else { 0.0 },
+        chat: usable - left - context, context }
+}
+
+fn show_context(mut a: App, surface: ContextSurface) {
+    if surface == .Changes {
+        if a.context != .Changes || !a.context_open { disk(mut a, .Diff) }
+        a.editor_expanded = false
+    }
+    a.context = surface
+    a.context_open = true
+}
+
+@derive(Copy)
+struct ContextDrag {
+    x: f32
+    shown: f32
+    preferred: u64
+}
+
+fn context_width_at(a: App, requested: f32) -> u64 {
+    let side = if a.prefs.rail { SESSIONS_WIDTH + 1.0 } else { 0.0 }
+    let max_width = std.num.max(CONTEXT_MIN, a.window.w - side - CONTEXT_EDGES - CHAT_MIN)
+    std.f32.clamp(requested, CONTEXT_MIN, max_width).to_u64()
+}
+
+fn set_context_width(mut a: App, requested: f32) {
+    if !a.context_open || a.editor_expanded { return }
+    let width = context_width_at(a, requested)
+    if width == split_layout(a, a.window.w).context.to_u64() { return }
+    a.prefs.pane = width
+    persist(mut a)
+}
+
+fn resize_context(mut a: App, e: ui.InputEvent) {
+    let x = e.rect.x + e.x
+    match e.kind {
+        .Down { button: .Left, .. } if a.context_open && !a.editor_expanded => {
+            a.context_drag = .Some(ContextDrag { x, shown: split_layout(a, a.window.w).context, preferred: a.prefs.pane })
+        }
+        .Move | .Up { button: .Left } => if a.context_drag is .Some(drag) {
+            let width = context_width_at(a, drag.shown + drag.x - x)
+            a.prefs.pane = if width == drag.shown.to_u64() { drag.preferred } else { width }
+            if e.kind is .Up { .. } {
+                a.context_drag = .None
+                if a.prefs.pane != drag.preferred { persist(mut a) }
+            }
+        }
+        .Cancel => if a.context_drag is .Some(drag) {
+            a.prefs.pane = drag.preferred
+            a.context_drag = .None
+        }
+        _ => ()
+    }
+}

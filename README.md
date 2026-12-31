@@ -21,9 +21,11 @@ launcher even when `blood` isn't on your shell's `PATH`. It uses the
 project-local 0.0.28 compiler and lets Blood manage its
 per-workspace cache outside the checkout. An explicit `BLOOD_DB` still works.
 
-1. Choose a directory or press Cmd/Ctrl+O and enter an absolute path. Click a
-   file to edit it. Cmd/Ctrl+S saves, Cmd/Ctrl+F finds, Cmd/Ctrl+B toggles the rail.
-   **Changes** shows Git status and a working-tree preview.
+1. Choose a project or press Cmd/Ctrl+O and enter an absolute path.
+   Cmd/Ctrl+B toggles project and session navigation. Use **Files** on the
+   right to edit a file. Cmd/Ctrl+S saves, Cmd/Ctrl+F finds. Drag the divider,
+   expand the editor or hide the pane. **Changes** shows Git status and a
+   working-tree preview.
 2. For a local service, run `opencode pair` privately. Copy the one-use URL.
    Click **Offline → Paste link & connect**. For manual attachment type a
    loopback HTTP origin with port, copy the password and use **Paste password
@@ -31,7 +33,7 @@ per-workspace cache outside the checkout. An explicit `BLOOD_DB` still works.
 3. Press Cmd/Ctrl+N to name a session. Type a prompt and use **Send** or
    Cmd/Ctrl+Enter. Enter adds a line. Open a second session while the first
    runs. Select the intended session before pressing **Stop**. Click its title
-   to rename it. Use the model control to cycle available models.
+   to rename it. Open the model control and select **Next model** to cycle.
 4. For camera-free diagnostics, click **Public → Replay**, then **Public** to
    turn it off. [Camera setup](tools/gaze/DOCUMENTATION.md) is separate.
 

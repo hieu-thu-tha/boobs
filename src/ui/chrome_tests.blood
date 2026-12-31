@@ -2,7 +2,7 @@ namespace boobs
 
 test "the project name and selected rows stay visible at minimum width" {
     let a = App { prefs: boobs.settings.Preferences { root: "/fixture/renderer-synchronization" },
-        window: ui.WindowInfo { w: 920.0, h: 620.0 } }
+        window: ui.WindowInfo { w: 920.0, h: 620.0 }, directory: "/fixture/renderer-synchronization" }
     a.files = [boobs.workspace.Entry { name: "render", path: "render", folder: false }]
     a.tabs = [boobs.editor.open_file("render", "")]
     a.agent.sessions = [boobs.sync.Session { id: opencode.SessionId { value: "alpha" }, title: "Alpha" }]
@@ -11,11 +11,13 @@ test "the project name and selected rows stay visible at minimum width" {
     let host = ui.FakeShell {}
     let root = ui.key("surface").child("root")
     let toolbar = root.child("toolbar")
-    let rail = root.child("workspace").child("rail")
+    let work = root.child("workspace")
+    let files = work.child("center").child("directory-${a.directory}")
+    let rail = work.child("rail")
     let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
     let .Some(folder) = scene.rect_of(toolbar.child("folder")) else { assert false; return }
     assert folder.w > 120.0
-    for row in [rail.child("files").child("render"), rail.child("sessions-list").child("alpha").child("title")] {
+    for row in [files.child("render"), rail.child("sessions-list").child("alpha").child("title")] {
         let .Some(marker) = scene.rect_of(row.child("selected")) else { assert false; return }
         let .Some(pick) = scene.rect_of(row.child("pick")) else { assert false; return }
         assert marker.w == 2.0 && marker.h >= pick.h && marker.x + marker.w <= pick.x

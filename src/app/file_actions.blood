@@ -169,6 +169,7 @@ priv fn close_tab(mut a: App, path: str, discard: bool) {
     }
     let _ = a.tabs.remove(i) ?? return
     let _ = a.reloads.remove(path)
+    if a.tabs.is_empty() { a.editor_expanded = false }
     if i <= a.tab && a.tab > 0 { a.tab -= 1 }
     if a.conflict_path == path { clear_conflict(mut a) }
     a.close_path = ""

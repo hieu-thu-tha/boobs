@@ -1,0 +1,142 @@
+namespace boobs
+
+fn context_rail(a: App, mut v: ui.View<Msg>) {
+    let st = back(mut v, SIDEBAR)
+    v.col("context-rail", ui.Box { w: .Fixed(CONTEXT_RAIL_WIDTH), h: .Fill, style: st,
+        pad: ui.Insets.xy(4.0, 8.0), gap: 4.0 }) { mut v =>
+        let files = a.context_open && a.context == .Files
+        let changes_on = a.context_open && a.context == .Changes
+        action(mut v, "files", "Files", .Context(.Files), TEXT, .Fill, if files { .Selected } else { .Neutral })
+        action(mut v, "changes", "Changes", .Context(.Changes), TEXT, .Fill, if changes_on { .Selected } else { .Neutral })
+        if !a.git.is_empty() { text(mut v, "count", "${a.git.len()} changed", MUTED, 12.0) }
+        if a.context_open {
+            action(mut v, "hide", "Hide", .CollapseContext, MUTED, .Fill)
+        }
+    }
+}
+
+fn context_handle(a: App, mut v: ui.View<Msg>) {
+    let shown = a.context_drag.is_some()
+    let hover = v.hovered() == v.scope_id().child("split")
+    let st = back(mut v, if shown || hover { FOCUS } else { SIDEBAR })
+    v.rect("split", ui.Box { w: .Fixed(CONTEXT_HANDLE_WIDTH), h: .Fill, style: st })
+    if a.editor_expanded { return }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } | .Move | .Up { button: .Left } | .Cancel => .Send(.ResizeContext(move e))
+            _ => .Pass
+        }
+    }
+}
+
+fn context_view(a: App, mut v: ui.View<Msg>, width: f32) {
+    let st = back(mut v, EDITOR)
+    v.col("center", ui.Box { w: .Fixed(width), h: .Fill, style: st }) { mut v =>
+        let top = bar(mut v)
+        v.row("context-heading", top) { mut v =>
+            heading(mut v, "title", if a.context == .Files { "Files" } else { "Changes" })
+            space(mut v)
+            if a.context == .Files && a.tab < a.tabs.len() {
+                let label = if a.editor_expanded { "Restore split" } else if width < 320.0 { "Expand" } else { "Expand editor" }
+                action(mut v, "expand", label, .ExpandEditor)
+            }
+            if !a.editor_expanded {
+                action(mut v, "narrow", "−", .Narrow, MUTED, .Hug, if width > CONTEXT_MIN { .Neutral } else { .Disabled })
+                action(mut v, "widen", "+", .Wide, MUTED, .Hug,
+                    if context_width_at(a, width + 32.0) > width.to_u64() { .Neutral } else { .Disabled })
+            }
+            action(mut v, "refresh", "Refresh", .Refresh, MUTED)
+        }
+        if a.context == .Changes { changes(a, mut v) }
+        else { files_view(a, mut v, width) }
+    }
+}
+
+fn files_view(a: App, mut v: ui.View<Msg>, width: f32) {
+    let open = a.tab < a.tabs.len()
+    if open {
+        let row = bar(mut v, 36.0)
+        v.row("file-actions", row) { mut v =>
+            action(mut v, "tree", if a.tree { "Hide folders" } else { "Browse files" }, .Tree, MUTED)
+            space(mut v)
+            action(mut v, "save", "Save", .Save)
+            action(mut v, "close", "Close", .Close)
+        }
+    }
+    if a.tree || !open { file_browser(a, mut v, width, open) }
+    if open {
+        file_tabs(a, mut v, width)
+        boobs.editor.draw(a.tabs[a.tab], mut v, a.prefs.font.to_f32()) { move e => .Edit(move e) }
+    }
+}
+
+fn file_browser(a: App, mut v: ui.View<Msg>, width: f32, open: bool) {
+    let st = back(mut v, SIDEBAR)
+    v.scroll("directory-${a.directory}", ui.Box { h: if open { .Fixed(124.0) } else { .Fill },
+        pad: ui.Insets.all(9.0), gap: 2.0, style: st }) { mut v =>
+        if a.prefs.root.is_empty() {
+            action(mut v, "choose", "Choose folder…", .Browse)
+            action(mut v, "path", "Enter a path", .Show(.Project), MUTED)
+        } else {
+            if a.directory != a.prefs.root {
+                action(mut v, "parent", "‹ Parent folder", .Folder(std.path.parent(a.directory) ?? a.prefs.root.clone()), MUTED, .Fill)
+            }
+            if a.files.is_empty() { text(mut v, "empty", "No files to show", MUTED) }
+            for item in a.files {
+                let selected = open && a.tabs[a.tab].path == item.path
+                let label = short_label(mut v, if item.folder { "›  ${item.name}" } else { "   ${item.name}" }, width - 36.0)
+                v.row(item.path, ui.Box {}) { mut v =>
+                    if selected { selected_marker(mut v) }
+                    action(mut v, "pick", label, if item.folder { .Folder(item.path.clone()) } else { .File(item.path.clone()) },
+                        TEXT, .Fill, if selected { .Selected } else { .Neutral })
+                }
+            }
+        }
+    }
+}
+
+fn file_tabs(a: App, mut v: ui.View<Msg>, width: f32) {
+    let st = back(mut v, SIDEBAR)
+    let slots = std.num.max(1u64, (width / 125.0).to_u64())
+    let slot_width = (width - 12.0) / slots.to_f32()
+    let rows = (a.tabs.len() + slots - 1) / slots
+    let tracks = Vec.filled<ui.GridTrack>(slots, .Fixed(slot_width))
+    v.scroll("tabs", ui.Box { style: st, h: .Fixed(if rows > 1 { 60.0 } else { 30.0 }), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.grid("tab-grid", ui.Box {}, tracks) { mut v =>
+            for i in 0..a.tabs.len() {
+                let doc = a.tabs[i]
+                let mark = if boobs.editor.dirty(doc) { " •" } else { "" }
+                let label = short_label(mut v, filename(doc.path), slot_width - 32.0)
+                v.col(doc.path, ui.Box {}) { mut v =>
+                    let line = back(mut v, if i == a.tab { FOCUS } else { SIDEBAR })
+                    v.rect("indicator", ui.Box { h: .Fixed(2.0), style: line })
+                    action(mut v, "tab", "$label$mark", .Tab(doc.path.clone()), if i == a.tab { TEXT } else { MUTED },
+                        .Fill, if i == a.tab { .Tab } else { .Neutral })
+                }
+            }
+        }
+    }
+}
+
+fn changes(a: App, mut v: ui.View<Msg>) {
+    v.scroll("changes", ui.Box { h: .Fill, pad: ui.Insets.all(12.0), gap: 2.0 }) { mut v =>
+        text(mut v, "heading", "Working tree", MUTED, 12.0)
+        for i in 0..a.git.len() { text(mut v, "status$i", a.git[i]) }
+        if a.git.is_empty() && a.patch.is_empty() { text(mut v, "empty", "No local changes", MUTED) }
+        let plus = ink(mut v, 0x7ccd8e, 13.0, ui.FACE_MONO)
+        let minus = ink(mut v, ERROR, 13.0, ui.FACE_MONO)
+        let hunk = ink(mut v, INFO, 13.0, ui.FACE_MONO)
+        let plain = ink(mut v, TEXT, 13.0, ui.FACE_MONO)
+        let added = back(mut v, 0x141e17)
+        let removed = back(mut v, 0x281619)
+        for i in 0..a.patch.len() {
+            let line = a.patch[i]
+            let (st, bg) = if line.starts_with("+++") || line.starts_with("---") { (plain, ui.StyleId.none()) }
+                else if line.starts_with("+") { (plus, added) } else if line.starts_with("-") { (minus, removed) }
+                else if line.starts_with("@@") { (hunk, ui.StyleId.none()) } else { (plain, ui.StyleId.none()) }
+            v.col("line$i", ui.Box { style: bg }) { mut v =>
+                v.text_box("code", line, .Fill, .Hug, st)
+            }
+        }
+    }
+}
