@@ -1,127 +1,10 @@
 namespace boobs
 
-fn rail(a: App, mut v: ui.View<Msg>) {
-    let st = back(mut v, SIDEBAR)
-    v.col("rail", ui.Box { w: .Fixed(222.0), h: .Fill, style: st, pad: ui.Insets.all(9.0), gap: 7.0 }) { mut v =>
-        v.row("heading", ui.Box { align: .Center }) { mut v =>
-            text(mut v, "name", "Files", MUTED)
-            space(mut v)
-            action(mut v, "refresh", "Refresh", .Refresh, MUTED)
-        }
-        v.scroll("files", ui.Box { h: .Fill }) { mut v =>
-            if a.directory != a.prefs.root {
-                action(mut v, "parent", "‹  Parent folder", .Folder(std.path.parent(a.directory) ?? a.prefs.root.clone()), MUTED, .Fill)
-            }
-            if a.prefs.root.is_empty() { action(mut v, "choose", "Open project…", .Show(.Project), TEXT, .Fill) }
-            for i in 0..a.files.len() {
-                let item = a.files[i]
-                if item.folder {
-                    action(mut v, item.path, "›   ${item.name}", .Folder(item.path.clone()), TEXT, .Fill)
-                } else {
-                    let selected = a.tab < a.tabs.len() && a.tabs[a.tab].path == item.path
-                    v.row(item.path, ui.Box {}) { mut v =>
-                        if selected { selected_marker(mut v) }
-                        action(mut v, "pick", "    ${item.name}", .File(item.path.clone()), TEXT, .Fill,
-                            if selected { .Selected } else { .Neutral })
-                    }
-                }
-            }
-        }
-        v.row("sessions", ui.Box { align: .Center }) { mut v =>
-            text(mut v, "name", "Sessions", MUTED)
-            space(mut v)
-            action(mut v, "new", "+ New", .Show(.New))
-        }
-        let spec = input_spec(mut v)
-        v.field("search", "Search sessions", a.search, spec) { move s => .Search(move s) }
-        v.scroll("sessions-list", ui.Box { h: .Fixed(190.0), gap: 2.0 }) { mut v =>
-            for i in 0..a.agent.sessions.len() {
-                let t = a.agent.sessions[i]
-                if t.archived != a.archived || !std.text.ascii_lower_str(t.title).contains(std.text.ascii_lower_str(a.search)) { continue }
-                let picked = i == a.agent.selected
-                v.col(t.id.value, ui.Box { gap: 1.0 }) { mut v =>
-                    v.row("title", ui.Box {}) { mut v =>
-                        if picked { selected_marker(mut v) }
-                        action(mut v, "pick", t.title, .SelectSession(t.id.clone()), TEXT, .Fill, if picked { .Selected } else { .Neutral })
-                    }
-                    text(mut v, "state", "   ${boobs.sync.label(t)}", session_tone(t), 12.0)
-                }
-            }
-            if !a.agent.cursor.is_empty() { action(mut v, "next", "More sessions", .More) }
-        }
-        action(mut v, "archive", if a.archived { "Show active sessions" } else { "Show archived" }, .Archived, MUTED)
-    }
-}
-
-fn changes(a: App, mut v: ui.View<Msg>) {
-    v.scroll("changes", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 3.0 }) { mut v =>
-        text(mut v, "heading", "Working tree", MUTED)
-        for i in 0..a.git.len() { text(mut v, "status$i", a.git[i]) }
-        if a.git.is_empty() && a.patch.is_empty() { text(mut v, "empty", "No local changes", MUTED) }
-        for i in 0..a.patch.len() {
-            let line = a.patch[i]
-            let tone = if line.starts_with("+") { SUCCESS } else if line.starts_with("-") { ERROR }
-                else if line.starts_with("@@") { INFO } else { TEXT }
-            text(mut v, "line$i", line, tone)
-        }
-    }
-}
-
-fn center(a: App, mut v: ui.View<Msg>) {
-    let st = back(mut v, EDITOR)
-    v.col("center", ui.Box { h: .Fill, style: st }) { mut v =>
-        let top = bar(mut v)
-        v.row("tabs", top) { mut v =>
-            action(mut v, "diff", "Changes  ${a.git.len()}", .ToggleDiff, if a.diff { TEXT } else { MUTED })
-            for i in 0..a.tabs.len() {
-                let mark = if boobs.editor.dirty(a.tabs[i]) { "  •" } else { "" }
-                let path = a.tabs[i].path
-                action(mut v, "tab-$path", "${filename(path)}$mark", .Tab(path.clone()),
-                    if a.tab == i && !a.diff { FOCUS } else { TEXT })
-            }
-            space(mut v)
-            if !a.tabs.is_empty() && !a.diff {
-                action(mut v, "save", "Save", .Save)
-                action(mut v, "close", "×", .Close)
-            }
-        }
-        if a.diff { changes(a, mut v) }
-        else if a.tab < a.tabs.len() {
-            boobs.editor.draw(a.tabs[a.tab], mut v, a.prefs.font.to_f32()) { move e => .Edit(move e) }
-        } else {
-            v.col("start", ui.Box { align: .Center, justify: .Center, h: .Fill, gap: 15.0 }) { mut v =>
-                if a.prefs.root.is_empty() {
-                    text(mut v, "title", "Open a project", TEXT, 21.0)
-                    action(mut v, "browse", "Choose folder…", .Browse)
-                    action(mut v, "path", "Enter a path", .Show(.Project), MUTED)
-                } else {
-                    text(mut v, "title", filename(a.prefs.root), TEXT, 21.0)
-                    text(mut v, "hint", "Select a file to start editing.", MUTED)
-                    action(mut v, "changes", "Review changes", .ToggleDiff)
-                }
-            }
-        }
-    }
-}
-
-fn pane(a: App) -> f32 {
-    std.f32.clamp(a.prefs.pane.to_f32(), 336.0, std.num.max(336.0, a.window.w * 0.49))
-}
-
-fn session_tone(s: boobs.sync.Session) -> u32 {
-    if !s.pending.is_empty() { return WARNING }
-    match s.phase {
-        .Failed => ERROR
-        .Completed => SUCCESS
-        .Queued | .Running | .Stopping => INFO
-        _ => MUTED
-    }
-}
-
 fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
     // The renderer can retain its previous extent during a programmatic resize.
     let w = std.num.min(a.window.w, v.width())
     let h = std.num.min(a.window.h, v.height())
+    let split = split_layout(a, w)
     v.stack("surface", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
         let bg = back(mut v, DIVIDER)
         v.col("root", ui.Box { w: .Fixed(w), h: .Fixed(h), style: bg, gap: 1.0 }) { mut v =>
@@ -130,7 +13,7 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
                 let brand = v.style(ui.Style { bg: .Some(color(0xdc1f3a)), radius: 2.0 })
                 v.rect("mark", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: brand })
                 heading(mut v, "brand", "BOOBS")
-                action(mut v, "rail", "Sessions", .Rail, TEXT, .Hug, if a.prefs.rail { .Selected } else { .Neutral })
+                action(mut v, "rail", "Sessions", .Rail, TEXT, .Hug, if split.sidebar > 0.0 { .Selected } else { .Neutral })
                 let project = if a.prefs.root.is_empty() { "Open project…" }
                     else { short_label(mut v, filename(a.prefs.root), w * 0.24) }
                 action(mut v, "folder", project, .Show(.Project))
@@ -139,15 +22,17 @@ fn draw(_win: Window, a: App, mut v: ui.View<Msg>) {
                 action(mut v, "find", "Find", .Show(.Find), MUTED)
                 action(mut v, "small", "A−", .Smaller, MUTED)
                 action(mut v, "big", "A+", .Larger, MUTED)
-                action(mut v, "narrow", "−", .Narrow, MUTED)
-                action(mut v, "widen", "+", .Wide, MUTED)
                 action(mut v, "connect", a.agent.status, .Show(.Connection), if a.agent.online { SUCCESS } else { MUTED })
             }
             if a.panel != .None { panel(a, mut v, w) }
             v.row("workspace", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-                if a.prefs.rail && a.window.w >= 890.0 { rail(a, mut v) }
-                center(a, mut v)
-                conversation(a, mut v, pane(a))
+                if split.sidebar > 0.0 { sessions_view(a, mut v, split.sidebar) }
+                conversation(a, mut v, split.chat)
+                if a.context_open {
+                    context_handle(a, mut v)
+                    context_view(a, mut v, split.context)
+                }
+                context_rail(a, mut v)
             }
             status(a, mut v, w)
         }

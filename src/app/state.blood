@@ -2,9 +2,11 @@ namespace boobs
 
 @derive(Copy, Eq) enum Window { Main }
 @derive(Copy, Eq) enum Panel { None, Project, Connection, New, Rename, Find, Gaze, Quit, Conflict, Close, Models }
+@derive(Copy, Eq) enum ContextSurface { Files, Changes }
 enum Msg {
     Tick, Quit, Exit(u64), Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
     Value(str), Url(str), Pair, Password, ToggleDiff, Refresh, Folder(str), File(str),
+    Context(ContextSurface), CollapseContext, ExpandEditor, Tree, ResizeContext(ui.InputEvent),
     Tab(str), Close, DiscardTab { path: str, prompt: u64 }, Save,
     Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
     Search(str), Session(u64), SelectSession(opencode.SessionId), Create,
@@ -38,7 +40,11 @@ struct App {
     directory: str = ""
     tabs: Vec<boobs.editor.Buffer> = []
     tab: u64 = 0
-    diff: bool = false
+    context: ContextSurface = .Files
+    context_open: bool = true
+    editor_expanded: bool = false
+    tree: bool = true
+    context_drag: Option<ContextDrag> = .None
     patch: Vec<str> = []
     git: Vec<str> = []
     branch: str = ""
@@ -103,7 +109,9 @@ fn open_project(mut a: App, path: str) {
     a.patch.clear()
     a.branch = ""
     a.tab = 0
-    a.diff = false
+    a.context = .Files
+    a.editor_expanded = false
+    a.context_drag = .None
     a.panel = .None
     clear_conflict(mut a)
     a.reloads.clear()
@@ -164,7 +172,6 @@ fn result(mut a: App, e: boobs.workspace.Event) {
                 a.tabs.push(move doc)
                 select_file_tab(mut a, a.tabs.len() - 1)
             }
-            a.diff = false
         }
         .Save => ()
         .Diff => { a.branch = e.branch.clone(); a.patch = e.text.lines(); a.git = e.status.lines() }
@@ -221,12 +228,19 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Exit(prompt) => if a.panel == .Quit && a.close_prompt == prompt { request_quit(mut a, mut cmds, true) }
         .Quit => request_quit(mut a, mut cmds, false)
         .Resize(info) => {
+            if a.window.w != info.w || a.window.h != info.h || !info.focused { a.context_drag = .None }
             if a.gaze.live && (a.window.w != info.w || a.window.h != info.h || a.window.scale != info.scale) {
                 gaze_command(mut a, .Calibrate)
             }
             a.window = info
         }
-        .Show(panel) => if panel != .Rename { show_panel(mut a, panel) }
+        .Show(panel) => if panel != .Rename {
+            if panel == .Find {
+                if !has_tab { a.notice = "Open a file to find text."; return }
+                show_context(mut a, .Files)
+            }
+            show_panel(mut a, panel)
+        }
         .NoticeDetails => a.notice_details = !a.notice_details
         .DismissNotice => {
             a.notice = ""
@@ -260,29 +274,54 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             let url = a.url.clone()
             attach_session_surface(mut a, url, password)
         }
-        .Rail => { a.prefs.rail = !a.prefs.rail; persist(mut a) }
-        .Narrow => { a.prefs.pane = std.num.max(320u64, a.prefs.pane - 40); persist(mut a) }
-        .Wide => { a.prefs.pane = std.num.min(800u64, a.prefs.pane + 40); persist(mut a) }
+        .Rail => {
+            a.context_drag = .None
+            let reveal = split_layout(a, a.window.w).sidebar == 0.0
+            if reveal && a.editor_expanded { a.editor_expanded = false }
+            if a.prefs.rail != reveal {
+                a.prefs.rail = reveal
+                persist(mut a)
+            }
+        }
+        .Narrow => set_context_width(mut a, split_layout(a, a.window.w).context - 32.0)
+        .Wide => set_context_width(mut a, split_layout(a, a.window.w).context + 32.0)
+        .ResizeContext(e) => resize_context(mut a, e)
         .Smaller => { a.prefs.font = std.num.max(10u64, a.prefs.font - 1); persist(mut a) }
         .Larger => { a.prefs.font = std.num.min(26u64, a.prefs.font + 1); persist(mut a) }
-        .ToggleDiff => {
-            a.diff = !a.diff
-            if a.diff { disk(mut a, .Diff) }
+        .ToggleDiff => show_context(mut a, if a.context == .Changes { .Files } else { .Changes })
+        .Context(surface) => show_context(mut a, surface)
+        .CollapseContext => {
+            blur_file(mut a)
+            let focus = ui.key("surface").child("root").child("workspace").child("context-rail")
+            cmds.focus(focus.child(if a.context == .Files { "files" } else { "changes" }))
+            a.context_open = false
+            a.editor_expanded = false
+            a.context_drag = .None
         }
+        .ExpandEditor => if has_tab {
+            a.context_drag = .None
+            show_context(mut a, .Files)
+            a.editor_expanded = !a.editor_expanded
+        }
+        .Tree => a.tree = !a.tree
         .Refresh => { let path = a.directory.clone(); disk(mut a, .List, path); disk(mut a, .Diff) }
         .Folder(path) => disk(mut a, .List, path)
         .File(path) => {
-            if file_index(a, path) is .Some(ix) {
-                select_file_tab(mut a, ix)
-                a.diff = false
-            } else {
+            show_context(mut a, .Files)
+            if file_index(a, path) is .Some(ix) { select_file_tab(mut a, ix) }
+            else {
                 if a.panel == .Conflict { dismiss_conflict(mut a) }
                 disk(mut a, .Read, path)
             }
         }
         .Tab(path) => if file_index(a, path) is .Some(ix) {
             select_file_tab(mut a, ix)
-            a.diff = false
+            show_context(mut a, .Files)
+            let slots = file_tab_slots(split_layout(a, a.window.w).context)
+            if a.tabs.len() > slots * 2 {
+                let tabs = ui.key("surface").child("root").child("workspace").child("center").child("tabs")
+                cmds.focus(tabs.child("tab-grid").child(path).child("tab"))
+            }
         }
         .Close => request_tab_close(mut a)
         .DiscardTab { path, prompt } => discard_tab(mut a, path, prompt)
@@ -301,7 +340,10 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             file_edited(mut a)
             boobs.editor.redo(mut a.tabs[a.tab])
         }
-        .Find => if has_tab { boobs.editor.find(mut a.tabs[a.tab], a.value) }
+        .Find => if has_tab {
+            show_context(mut a, .Files)
+            boobs.editor.find(mut a.tabs[a.tab], a.value)
+        }
         .Search(text) => a.search = move text
         .Session(ix) => select_session_surface(mut a, ix)
         .SelectSession(id) => if boobs.sync.lookup(a.agent, id) is .Some(ix) {

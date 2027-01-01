@@ -422,7 +422,7 @@ test "window tab close and panel discard dispatch different actions" {
         defer scene.close()
         let host = ui.FakeShell {}
         let root = ui.key("surface").child("root")
-        let close = root.child("workspace").child("center").child("tabs").child("close")
+        let close = root.child("workspace").child("center").child("file-actions").child("close")
         for step in 0..3u64 {
             let id = if step < 2 { close } else { root.child("panel").child("discard-${a.close_prompt}") }
             let _ = scene.step_with(a, mut host, ui.OutlineText {}) { a, mut v => draw(.Main, a, mut v) }
