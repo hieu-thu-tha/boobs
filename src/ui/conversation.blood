@@ -1,0 +1,109 @@
+namespace boobs
+
+fn model_label(a: App) -> str {
+    if !a.agent.model.is_empty() { return a.agent.model.clone() }
+    let i = a.agent.selected
+    if i < a.agent.sessions.len() && !a.agent.sessions[i].model.is_empty() {
+        return a.agent.sessions[i].model.clone()
+    }
+    "Server default"
+}
+
+fn conversation(a: App, mut v: ui.View<Msg>, width: f32) {
+    let st = back(mut v, SIDEBAR)
+    v.col("agent", ui.Box { w: .Fixed(width), h: .Fill, style: st, pad: ui.Insets.all(12.0), gap: 9.0 }) { mut v =>
+        let i = a.agent.selected
+        if i >= a.agent.sessions.len() {
+            heading(mut v, "heading", "OpenCode")
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                if !a.agent.online {
+                    text(mut v, "hint", "Connect your OpenCode service", TEXT, 14.0)
+                    action(mut v, "pair", "Connect…", .Show(.Connection))
+                } else {
+                    text(mut v, "hint", "Select or start a session", TEXT, 14.0)
+                    action(mut v, "create", "New session", .Show(.New))
+                }
+            }
+        } else {
+            let tab = a.agent.sessions[i]
+            let target = SessionTarget { id: tab.id.clone(), generation: a.agent.connection.generation }
+            v.row(session_control_key("title", target), ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                let phase = boobs.sync.label(tab)
+                let phase_width = v.measure_text(phase, ui.Font.sized(12.0, 0))
+                let label = short_label(mut v, tab.title, width - phase_width - 131.0)
+                action(mut v, "rename", label, .BeginRename(target.clone()))
+                space(mut v)
+                text(mut v, "phase", phase, session_tone(tab), 12.0)
+                action(mut v, if tab.archived { "restore" } else { "archive" }, if tab.archived { "Restore" } else { "Archive" },
+                    if tab.archived { .Restore(target.clone()) } else { .Archive(target.clone()) }, MUTED)
+            }
+            v.scroll("messages-${tab.id.value}", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(3.0, 8.0) }) { mut v =>
+                if !tab.cursor.is_empty() { action(mut v, "previous", "Load earlier messages", .Earlier) }
+                if tab.messages.is_empty() { text(mut v, "empty", "Send a task to start this session.", MUTED) }
+                for item in tab.messages {
+                    v.col("${item.id}:${item.part}", ui.Box { gap: 6.0 }) { mut v =>
+                        text(mut v, "role", if item.role == "user" { "You" } else { item.role.clone() }, MUTED, 12.0)
+                        boobs.transcript.draw(item.body, mut v, width - 32.0) { move t => .Copy(move t) }
+                    }
+                }
+                if !tab.sent.is_empty() { text(mut v, "outgoing", tab.sent, TEXT) }
+            }
+            if tab.pending.get_view(0) is .Some(p) { pending(a, target, p, mut v) }
+            boobs.editor.prompt(a.composer, mut v) { move e => .Compose(move e) }
+            v.row(session_control_key("tools", target), ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                let model = model_label(a)
+                let label = short_label(mut v, model, width - 164.0)
+                action(mut v, "model", label, .Show(.Models), MUTED)
+                space(mut v)
+                if boobs.sync.busy(tab) {
+                    action(mut v, "stop", "■ Stop", .Stop(tab.id.clone()), ERROR, .Hug,
+                        if !a.agent.online || tab.phase == .Stopping { .Disabled } else { .Neutral })
+                }
+                let send = a.agent.online && !tab.archived && tab.sent.is_empty() &&
+                    !tab.draft.trim().is_empty() && !boobs.editor.composing(a.composer)
+                action(mut v, "send", "Send", .Send, TEXT, .Hug, if send { .Send } else { .Disabled })
+            }
+        }
+    }
+}
+
+fn pending(a: App, session: SessionTarget, p: opencode.Event, mut v: ui.View<Msg>) {
+    let target = RequestTarget { session: session.clone(), rid: p.request_id.clone() }
+    let draft = a.request_views.lookup(request_key(target)) ?? RequestView {}
+    let sending = reply_sending(draft.status, session.generation)
+    let st = back(mut v, RAISED)
+    let kind = if p.kind == .Permission { "permission" } else { "form" }
+    let key = session_control_key("pending", session)
+    v.col("$key-$kind-${p.request_id}", ui.Box { style: st, gap: 4.0, pad: ui.Insets.all(9.0) }) { mut v =>
+        let label = if sending { "Submitting…" } else if draft.status == .Failed { "Could not submit. Try again." }
+            else if p.kind == .Permission { "Permission requested" } else { "Input requested" }
+        text(mut v, "kind", label, if draft.status == .Failed { ERROR } else { WARNING }, 12.0)
+        v.scroll("request", ui.Box { h: .Fixed(44.0) }) { mut v =>
+            let message = ink(mut v, TEXT)
+            v.text_box("text", p.text, .Fill, .Hug, message)
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            let look: ActionLook = if a.agent.online && !sending { .Neutral } else { .Disabled }
+            if p.kind == .Permission {
+                action(mut v, "allow", "Allow once", .Reply { target: target.clone(), action: .Allow },
+                    TEXT, .Hug, look)
+                action(mut v, "reject", "Reject", .Reply { target: target.clone(), action: .Reject },
+                    ERROR, .Hug, look)
+            } else {
+                let form = input_spec(mut v)
+                if sending {
+                    v.col("submitted-answer", ui.Box { h: form.h, style: form.style }) { mut v =>
+                        let style = v.style(ui.Style { color: .Some(color(MUTED)), font: ui.Font.sized(13.0, 0), clip_children: true })
+                        v.text_box("text", draft.answer, .Fill, .Fixed(20.0), style)
+                    }
+                } else {
+                    v.field("answer", "Answer", draft.answer, form) { move t =>
+                        .Answer { target: target.clone(), text: move t }
+                    }
+                }
+                action(mut v, "reply", "Submit answer", .Reply { target: target.clone(), action: .Answer },
+                    TEXT, .Hug, look)
+            }
+        }
+    }
+}

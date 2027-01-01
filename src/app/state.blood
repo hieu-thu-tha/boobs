@@ -1,16 +1,18 @@
 namespace boobs
 
 @derive(Copy, Eq) enum Window { Main }
-@derive(Copy, Eq) enum Panel { None, Project, Connection, New, Rename, Find, Gaze, Quit, Conflict, Close }
+@derive(Copy, Eq) enum Panel { None, Project, Connection, New, Rename, Find, Gaze, Quit, Conflict, Close, Models }
 enum Msg {
     Tick, Quit, Exit(u64), Resize(ui.WindowInfo), Show(Panel), Rail, Browse, Open, Project(str),
     Value(str), Url(str), Pair, Password, ToggleDiff, Refresh, Folder(str), File(str),
     Tab(str), Close, DiscardTab { path: str, prompt: u64 }, Save,
     Overwrite { path: str, prompt: u64 }, Reload { path: str, prompt: u64 }, Edit(ui.InputEvent), Undo, Redo, Find,
-    Search(str), Session(u64), Create, Rename, Archive, Archived, More, Earlier,
+    Search(str), Session(u64), SelectSession(opencode.SessionId), Create,
+    BeginRename(SessionTarget), Rename(SessionTarget), Archive(SessionTarget), Restore(SessionTarget), Archived, More, Earlier,
     Compose(ui.InputEvent), Send, Stop(opencode.SessionId), Copy(str), Model, Narrow, Wide, Larger, Smaller,
-    Reply { action: opencode.Action, rid: str }, Gaze(boobs.gaze.Action), Camera,
-    NoticeDetails, DismissNotice, DismissAgentError
+    Answer { target: RequestTarget, text: str },
+    Reply { target: RequestTarget, action: opencode.Action },
+    Gaze(boobs.gaze.Action), Camera, NoticeDetails, DismissNotice, DismissAgentError
 }
 
 struct App {
@@ -20,6 +22,9 @@ struct App {
     composer_id: str = ""
     panel: Panel = .None
     value: str = ""
+    rename_target: Option<SessionTarget> = .None
+    rename_invalid: bool = false
+    request_views: Map<(str, str), RequestView> = Map.new()
     url: str = ""
     search: str = ""
     archived: bool = false
@@ -108,6 +113,7 @@ fn open_project(mut a: App, path: str) {
     a.notice_details = false
     a.search = ""
     a.archived = false
+    if root != a.agent.directory { clear_session_surfaces(mut a) }
     boobs.sync.project(mut a.agent, root)
     disk(mut a, .List, root)
     disk(mut a, .Diff)
@@ -187,6 +193,16 @@ fn clipboard(host: u64) -> str
     std.text.from_utf8_slice(bytes[0..n]) ?? ""
 }
 
+fn show_panel(mut a: App, panel: Panel) {
+    a.close_after_save = .None
+    a.close_path = ""
+    clear_conflict(mut a)
+    a.panel = panel
+    a.value = if panel == .Project { a.prefs.root.clone() } else { "" }
+    a.rename_target = .None
+    a.rename_invalid = false
+}
+
 fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { ui.WindowHost, ui.desktop.Host }
 {
@@ -210,15 +226,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
             a.window = info
         }
-        .Show(panel) => {
-            a.close_after_save = .None
-            a.close_path = ""
-            clear_conflict(mut a)
-            a.panel = panel
-            a.value = if panel == .Project { a.prefs.root.clone() }
-                else if panel == .Rename && selected { a.agent.sessions[i].title.clone() }
-                else { "" }
-        }
+        .Show(panel) => if panel != .Rename { show_panel(mut a, panel) }
         .NoticeDetails => a.notice_details = !a.notice_details
         .DismissNotice => {
             a.notice = ""
@@ -236,19 +244,21 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Project(path) => open_project(mut a, path)
         .Open => { let path = a.value.trim(); open_project(mut a, path) }
-        .Value(value) => a.value = move value
+        .Value(value) => {
+            a.value = move value
+            a.rename_invalid = false
+        }
         .Url(value) => a.url = move value
         .Pair => {
             let url = clipboard(a.host)
             if !url.contains("/auth/connect/") { a.notice = "Copy the link from opencode pair first."; return }
-            boobs.sync.attach(mut a.agent, url, "")
-            a.panel = .None
+            attach_session_surface(mut a, url, "")
         }
         .Password => {
             let password = clipboard(a.host)
             if password.is_empty() { a.notice = "Copy the server password first."; return }
-            boobs.sync.attach(mut a.agent, a.url, password)
-            a.panel = .None
+            let url = a.url.clone()
+            attach_session_surface(mut a, url, password)
         }
         .Rail => { a.prefs.rail = !a.prefs.rail; persist(mut a) }
         .Narrow => { a.prefs.pane = std.num.max(320u64, a.prefs.pane - 40); persist(mut a) }
@@ -293,7 +303,10 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         }
         .Find => if has_tab { boobs.editor.find(mut a.tabs[a.tab], a.value) }
         .Search(text) => a.search = move text
-        .Session(ix) => { boobs.sync.select_session(mut a.agent, ix); a.value = "" }
+        .Session(ix) => select_session_surface(mut a, ix)
+        .SelectSession(id) => if boobs.sync.lookup(a.agent, id) is .Some(ix) {
+            select_session_surface(mut a, ix)
+        }
         .Archived => a.archived = !a.archived
         .Create => {
             if a.prefs.root.is_empty() { a.panel = .Project; return }
@@ -304,13 +317,14 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             a.search = ""
             a.archived = false
         }
-        .Rename | .Archive => if selected {
-            let id = a.agent.sessions[i].id.clone()
-            let action: opencode.Action = if a.panel == .Rename { .Rename }
-                else if a.agent.sessions[i].archived { .Restore } else { .Archive }
-            boobs.sync.request(mut a.agent, action, id, a.value)
-            a.panel = .None
+        .BeginRename(target) => if current_session(a, target) {
+            show_panel(mut a, .Rename)
+            a.value = a.agent.sessions[i].title.clone()
+            a.rename_target = .Some(move target)
         }
+        .Rename(target) => rename_session(mut a, target)
+        .Archive(target) => set_session_archived(mut a, target, true)
+        .Restore(target) => set_session_archived(mut a, target, false)
         .More => {
             let cursor = a.agent.cursor.clone()
             boobs.sync.request(mut a.agent, .Sessions, opencode.SessionId {}, "", "", cursor)
@@ -342,11 +356,13 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
             a.agent.model = move next
         }
-        .Reply { action, rid } => if selected {
-            let id = a.agent.sessions[i].id.clone()
-            boobs.sync.request(mut a.agent, action, id, a.value, rid)
-            a.value = ""
+        .Answer { target, text } => if current_request(a, target, .Answer) {
+            let key = request_key(target)
+            let draft = a.request_views.lookup(key) ?? RequestView {}
+            if reply_sending(draft.status, target.session.generation) { return }
+            a.request_views.insert(move key, RequestView { answer: move text, status: draft.status })
         }
+        .Reply { target, action } => submit_request_reply(mut a, target, action)
         .Gaze(action) => gaze_command(mut a, action)
         .Camera => {
             gaze_command(mut a, .Off)

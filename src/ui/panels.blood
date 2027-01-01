@@ -1,0 +1,90 @@
+namespace boobs
+
+fn panel(a: App, mut v: ui.View<Msg>, w: f32) {
+    let row = bar(mut v, 44.0)
+    v.row("panel", row) { mut v =>
+        match a.panel {
+            .Project | .Find | .New | .Rename => {
+                let label = match a.panel {
+                    .Project => "Project folder", .Find => "Find", .New => "New session", _ => "Rename session"
+                }
+                text(mut v, "label", label)
+                let spec = input_spec(mut v)
+                let field = if a.panel == .Rename && a.rename_target is .Some(target) {
+                    session_control_key("rename-value", target)
+                } else { "value" }
+                v.field(field, label, a.value, spec) { move t => .Value(move t) }
+                if a.panel == .Project {
+                    action(mut v, "browse", "Browse…", .Browse)
+                    action(mut v, "open", "Open", .Open)
+                } else if a.panel == .Find { action(mut v, "find", "Next", .Find) }
+                else if a.panel == .New { action(mut v, "create", "Create", .Create) }
+                else if a.rename_target is .Some(target) {
+                    if a.rename_invalid { text(mut v, "validation", "Enter a session name.", ERROR, 12.0) }
+                    action(mut v, session_control_key("rename", target), "Rename", .Rename(target.clone()))
+                }
+            }
+            .Connection => {
+                action(mut v, "pair", "Paste link & connect", .Pair)
+                text(mut v, "how", "Copy the link from opencode pair", MUTED, 12.0)
+                text(mut v, "alt", "or", MUTED)
+                let spec = input_spec(mut v)
+                v.field("url", "http://127.0.0.1:port", a.url, spec) { move t => .Url(move t) }
+                action(mut v, "password", "Paste password & connect", .Password)
+            }
+            .Gaze => {
+                action(mut v, "off", "Public", .Gaze(.Off))
+                action(mut v, "replay", "Replay", .Gaze(.Replay))
+                action(mut v, "device", "Device ${a.prefs.device}", .Camera)
+                action(mut v, "start", "Start camera", .Gaze(.Start))
+                action(mut v, "calibrate", "Calibrate", .Gaze(.Calibrate))
+                if a.step < 9 { action(mut v, "next", "Record target", .Gaze(.Target)) }
+                else { action(mut v, "finish", "Finish", .Gaze(.Finish)) }
+                let label = short_label(mut v, "${a.gaze.status}   ${a.gaze.zone}", w - 600.0)
+                text(mut v, "state", label, if a.gaze.live { WARNING } else { MUTED })
+                space(mut v)
+            }
+            .Close => {
+                let name = short_label(mut v, filename(a.close_path), w - 340.0)
+                let prompt = a.close_prompt
+                text(mut v, "warning", "Discard unsaved edits to $name?", ERROR)
+                action(mut v, "discard-$prompt", "Discard", .DiscardTab { path: a.close_path.clone(), prompt }, ERROR)
+                space(mut v)
+            }
+            .Quit => {
+                text(mut v, "warning", "Discard unsaved edits?", ERROR)
+                action(mut v, "quit-${a.close_prompt}", "Discard", .Exit(a.close_prompt), ERROR)
+                space(mut v)
+            }
+            .Conflict => {
+                let label = short_label(mut v, "${filename(a.conflict_path)} changed on disk.", w - 365.0)
+                let prompt = a.conflict_prompt
+                text(mut v, "warning", label, ERROR)
+                action(mut v, "keep-$prompt", "Overwrite disk", .Overwrite { path: a.conflict_path.clone(), prompt }, ERROR)
+                action(mut v, "reload-$prompt", "Discard edits & reload", .Reload { path: a.conflict_path.clone(), prompt })
+                space(mut v)
+            }
+            .Models => {
+                text(mut v, "label", "Model", MUTED)
+                let style = ink(mut v, TEXT)
+                v.text_box("model", model_label(a), .Fill, .Hug, style)
+                if !a.agent.models.is_empty() { action(mut v, "next", "Next model", .Model) }
+            }
+            .None => ()
+        }
+        let cancel = if a.panel is .Close | .Quit | .Conflict { "Cancel" } else { "Close" }
+        action(mut v, "cancel", cancel, .Show(.None), MUTED)
+    }
+    if a.panel == .Project && !a.prefs.recent.is_empty() {
+        let row = bar(mut v)
+        v.row("recent", row) { mut v =>
+            text(mut v, "label", "Recent", MUTED)
+            let n = std.num.min(a.prefs.recent.len(), 6u64)
+            for i in 0..n {
+                let path = a.prefs.recent[i]
+                let label = short_label(mut v, filename(path), (w - 80.0) / n.to_f32() - 23.0)
+                action(mut v, path, label, .Project(path.clone()))
+            }
+        }
+    }
+}

@@ -11,7 +11,7 @@ priv fn drain_events(
     let changed = false
     for _ in 0..128u64 {
         let .Ok(event) = events.try_recv() else { break }
-        boobs.sync.receive(mut app.agent, event, now_ns() % 97)
+        receive_session_for_view(mut app, event, now_ns() % 97)
         if app.agent.online && app.prefs.server != app.agent.connection.base {
             app.prefs.server = app.agent.connection.base.clone()
             app.url = app.prefs.server.clone()
